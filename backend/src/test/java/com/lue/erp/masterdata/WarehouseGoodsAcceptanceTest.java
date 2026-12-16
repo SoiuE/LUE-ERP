@@ -52,6 +52,9 @@ class WarehouseGoodsAcceptanceTest {
         @Bean JdbcTemplate jdbc(DataSource ds){return new JdbcTemplate(ds);}
         @Bean DataSourceTransactionManager transactions(DataSource ds){return new DataSourceTransactionManager(ds);}
         @Bean AuthService auth(JdbcTemplate jdbc){return new AuthService(jdbc,new BCryptPasswordEncoder());}
+        @Bean SalesSpecController sales(JdbcTemplate db,AuthService auth,WarehouseGoodsController goods){
+            return new SalesSpecController(db,auth,goods,new com.lue.erp.mapping.ShopSkuMappingService(db,auth,new ObjectMapper()));
+        }
         @Bean WarehouseGoodsController controller(JdbcTemplate jdbc,AuthService auth){return new WarehouseGoodsController(jdbc,auth,new ObjectMapper());}
     }
 
@@ -67,7 +70,7 @@ class WarehouseGoodsAcceptanceTest {
         db.update("INSERT INTO roles(id,code,name) VALUES (1,'ADMIN','Administrator')");
         db.update("INSERT INTO users(id,username,password_hash,display_name) VALUES (1,'acceptance','unused','Acceptance'),(2,'denied','unused','Denied')");
         db.update("INSERT INTO user_roles(user_id,role_id) VALUES (1,1)");
-        for(String p:List.of("master.skus.view","master.mappings.view","master.data.manage"))db.update("INSERT INTO permissions(code,name,type) VALUES (?,?,'API')",p,p);
+        for(String p:List.of("master.shops.view","master.skus.view","master.mappings.view","master.data.manage"))db.update("INSERT INTO permissions(code,name,type) VALUES (?,?,'API')",p,p);
         db.update("INSERT INTO role_permissions(role_id,permission_id) SELECT 1,id FROM permissions");
         db.update("INSERT INTO skus(id,internal_sku,product_name,purchase_price) VALUES (1,'LEGACY','Legacy SKU',12.3456)");
         // V19 intentionally clears retired SKU inventory. Seed the preservation fixture
@@ -91,6 +94,28 @@ class WarehouseGoodsAcceptanceTest {
             public boolean supportsParameter(MethodParameter p){return p.hasParameterAnnotation(AuthenticationPrincipal.class);}
             public Object resolveArgument(MethodParameter p,ModelAndViewContainer m,NativeWebRequest r,WebDataBinderFactory b){return admin;}
         }).build();
+    }
+
+    @Test void salesSpecsShareCompositionAndRollbackAsOne() {
+        var sales=context.getBean(SalesSpecController.class);
+        long category=((Number)controller.category(Map.of("code","SA","name","Sales"),admin,request).data().get("id")).longValue();
+        long id=((Number)controller.createGoods(Map.of("categoryId",category,"requestKey",UUID.randomUUID().toString(),
+                "goodsName","sample","unit","roll"),admin,request).data().get("id")).longValue();
+        var a=new SalesSpecController.Shop(1,"a");
+        var b=new SalesSpecController.Shop(2,"B");
+        var input=new SalesSpecController.Input("2Rolls",BigDecimal.valueOf(2),List.of(a,b),"JIT");
+        assertThrows(AccessDeniedException.class,()->sales.generate(id,input,denied,request));
+        var bad=new SalesSpecController.Input("2Rolls",BigDecimal.valueOf(2),List.of(a,new SalesSpecController.Shop(2,"A")),"JIT");
+        assertThrows(IllegalArgumentException.class,()->sales.generate(id,bad,admin,request));
+        assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM goods_sales_specs",Integer.class));
+        assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM shop_sku_prefixes",Integer.class));
+        var result=sales.generate(id,input,admin,request).data();
+        assertEquals("SA-0001-2ROLLS",result.get("internalSku"));
+        assertEquals(List.of("A-SA-0001-2Rolls","B-SA-0001-2Rolls"),result.get("platformSkus"));
+        assertEquals(result,sales.generate(id,input,admin,request).data());
+        assertEquals(2,db.queryForObject("SELECT COUNT(*) FROM shop_sku_mappings WHERE sku_id=?",Integer.class,result.get("skuId")));
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM sku_composition_items WHERE warehouse_goods_id=? AND quantity=2",Integer.class,id));
+        assertThrows(IllegalArgumentException.class,()->sales.generate(id,new SalesSpecController.Input("2Rolls",BigDecimal.ONE,List.of(a),"JIT"),admin,request));
     }
 
     @AfterAll void close() {

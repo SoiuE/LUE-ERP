@@ -1,7 +1,7 @@
 <template>
   <section class="master-page">
     <WarehouseDetail ref="inspector"/>
-    <div class="management-head"><div><div class="eyebrow">PRODUCT DATA <span>/</span> WAREHOUSE GOODS</div><h1>仓库货品</h1><p>维护实际采购、存放和拣货的货品主档。此页面不会调整现有 SKU 库存。</p></div><div v-if="canManage"><GoodsCategories :items="categories" @changed="refreshCategories"/><el-button type="primary" @click="openCreate">＋ 新增货品</el-button></div></div>
+    <div class="management-head"><div><div class="eyebrow">PRODUCT DATA <span>/</span> WAREHOUSE GOODS</div><h1>仓库货品</h1><p>维护实际采购、存放和拣货的货品主档。此页面不会调整现有 SKU 库存。</p></div><div v-if="canManage"><SalesSpecs ref="sales"/><GoodsCategories :items="categories" @changed="refreshCategories"/><el-button type="primary" @click="openCreate">＋ 新增货品</el-button></div></div>
     <div class="master-toolbar"><el-input v-model="q" clearable placeholder="搜索编码、名称、规格或条码" style="max-width:360px" @keyup.enter="search"/><el-select v-model="status" clearable placeholder="全部状态" @change="search"><el-option label="启用" value="ACTIVE"/><el-option label="停用" value="INACTIVE"/></el-select><el-button @click="search">查询</el-button></div>
     <WarehouseTable name="items" :user-id="props.user?.id" :data="items" :loading="loading" empty="暂无仓库货品"
       identity="货品编码" :columns="['主图', '货品编码', '品类', '货品名称', '规格', '条码', '单位', '默认供应商', '参考采购价（人民币）', '状态', ...(canViewLocations ? ['库位'] : []), ...(canViewImages ? ['图片'] : []), ...(canManage ? ['操作'] : [])]" :total="total" :page="page" @paginate="paginate"
@@ -18,7 +18,7 @@
       <el-table-column v-if="shown('状态')" label="状态" :width="width('状态', 90)"><template #default="s"><el-tag :type="s.row.status==='ACTIVE'?'success':'info'">{{ s.row.status==='ACTIVE'?'启用':'停用' }}</el-tag></template></el-table-column>
       <el-table-column v-if="canViewLocations && shown('库位')" label="库位" :width="width('库位', 80)"><template #default="s"><el-button v-if="canViewLocations" link type="primary" @click="router.push({path:'/warehouse-locations',query:{goodsId:s.row.id}})">查看</el-button></template></el-table-column>
       <el-table-column v-if="canViewImages && shown('图片')" label="图片" :width="width('图片', 90)"><template #default="s"><el-button link type="primary" @click="imageGoods=s.row">多图</el-button></template></el-table-column>
-      <el-table-column v-if="canManage && shown('操作')" :fixed="pin ? 'right' : false" label="操作" :width="width('操作', 130)"><template #default="s"><el-button link type="primary" @click="openEdit(s.row)">编辑</el-button><el-button v-if="s.row.status==='ACTIVE'" link type="warning" @click="deactivate(s.row)">停用</el-button></template></el-table-column>
+      <el-table-column v-if="canManage && shown('操作')" :fixed="pin ? 'right' : false" label="操作" :width="width('操作', 185)"><template #default="s"><el-button link type="primary" @click="openEdit(s.row)">编辑</el-button><el-button link type="primary" v-if="canGenerate && s.row.categoryId && s.row.status==='ACTIVE'" @click="sales?.open(s.row)">生成SKU</el-button><el-button v-if="s.row.status==='ACTIVE'" link type="warning" @click="deactivate(s.row)">停用</el-button></template></el-table-column>
     </WarehouseTable>
     <el-dialog v-model="imageVisible" :title="`货品图片 · ${imageGoods?.goodsCode || ''} · ${imageGoods?.goodsName || ''} · ${imageGoods?.specification || '无规格'}`" width="min(1000px, calc(100vw - 24px))" destroy-on-close><ImageManager v-if="imageGoods" object-type="WAREHOUSE_GOODS" :object-id="imageGoods.id" :can-manage="canManageImages" /></el-dialog>
     <el-dialog v-model="visible" :title="editingId?'编辑仓库货品':'新增仓库货品'" width="min(680px, calc(100vw - 32px))"><el-form :model="form" label-position="top"><el-row :gutter="16"><el-col :span="12"><el-form-item v-if="!editingId" label="货品品类" required>
@@ -30,6 +30,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import SalesSpecs from '../components/SalesSpecs.vue'
 import GoodsCategories from '../components/GoodsCategories.vue'
 import WarehouseDetail from '../components/WarehouseDetail.vue'
 const inspector=ref<InstanceType<typeof WarehouseDetail>>()
@@ -50,6 +51,8 @@ import ImageManager from '../components/ImageManager.vue'
 import ProductReferenceImage from '../components/ProductReferenceImage.vue'
 import { useProductReferences } from '../utils/productReferences'
 const goodsImages=useProductReferences('WAREHOUSE_GOODS')
+const sales=ref<InstanceType<typeof SalesSpecs>>()
+const canGenerate=computed(()=>['master.skus.view','master.compositions.view','button.compositions.manage','master.shops.view','master.mappings.view','master.data.manage'].every(p=>props.user?.permissions.includes(p)))
 const props=defineProps<{user?:AuthUser}>();const router=useRouter(),route=useRoute();const canManage=computed(()=>props.user?.permissions.includes('button.goods.manage')??false),canViewLocations=computed(()=>props.user?.permissions.includes('warehouse.locations.view')??false),canViewImages=computed(()=>props.user?.permissions.includes('menu.images')??false),canManageImages=computed(()=>props.user?.permissions.includes('button.images.manage')??false)
 type Category={id:number;code:string;name:string;enabled:boolean|number;issued:number;nextNumber:number}
 const categories=ref<Category[]>([]),categoryId=ref<number>(),requestKey=ref('')
