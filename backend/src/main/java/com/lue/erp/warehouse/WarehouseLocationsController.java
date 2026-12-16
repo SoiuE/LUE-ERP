@@ -91,9 +91,9 @@ public class WarehouseLocationsController {
                     rack=rackNode(ids,wid,root,"SHELF",shelf,shelf+" 货架",user,req);
                     levelId=rackNode(ids,wid,rack,"LEVEL",levelCode,"第 "+level+" 层",user,req);
                     db.update("""
-                        INSERT INTO warehouse_locations(warehouse_id,level_id,location_code,slot_code,location_name,location_type,created_by)
-                        VALUES (?,?,?,?,?,?,?)
-                        """,wid,levelId,label,pad(slot),address,type,user.id());
+                        INSERT INTO warehouse_locations(warehouse_id,level_id,location_code,slot_code,location_name,scan_code,location_type,created_by)
+                        VALUES (?,?,?,?,?,?,?,?)
+                        """,wid,levelId,label,pad(slot),address,label,type,user.id());
                     added++;
                     state="已建";
                 }
@@ -182,7 +182,7 @@ public class WarehouseLocationsController {
         manage(user); long warehouseId=number(body.get("warehouseId"),"仓库"),levelId=number(body.get("levelId"),"层");warehouse(warehouseId,true);level(warehouseId,levelId);
         String locationCode=code(body.get("locationCode"),80,"库位编码"),slotCode=code(body.get("slotCode"),40,"位编码");
         String type=choice(body.get("locationType"),"库位类型","STORAGE","PRIMARY_PICK","PENDING_PUTAWAY","TEMPORARY","QUARANTINE");
-        db.update("INSERT INTO warehouse_locations(warehouse_id,level_id,location_code,slot_code,location_name,scan_code,location_type,note,created_by) VALUES (?,?,?,?,?,?,?,?,?)",warehouseId,levelId,locationCode,slotCode,optional(body.get("locationName"),120,"库位名称"),optional(body.get("scanCode"),100,"扫码编码"),type,optional(body.get("note"),1000,"备注"),user.id());
+        db.update("INSERT INTO warehouse_locations(warehouse_id,level_id,location_code,slot_code,location_name,scan_code,location_type,note,created_by) VALUES (?,?,?,?,?,?,?,?,?)",warehouseId,levelId,locationCode,slotCode,optional(body.get("locationName"),120,"库位名称"),scanCode(body,locationCode,null),type,optional(body.get("note"),1000,"备注"),user.id());
         long id=lastId();audit(user,req,"location.create","warehouse_location",id,body);return ApiResponse.ok(Map.of("id",id));
     }
 
@@ -198,7 +198,7 @@ public class WarehouseLocationsController {
             if((balances!=null&&balances>0)||(tasks!=null&&tasks>0))throw new IllegalArgumentException("该库位有数量或未完成任务，不能变更实体层/位；请先通过业务单据处理库存并完成任务");
         }
         if(!"PRIMARY_PICK".equals(type) && !db.queryForList("SELECT id FROM warehouse_goods_location_assignments WHERE location_id=? AND status='ACTIVE' AND is_primary_pick=TRUE LIMIT 1",id).isEmpty())throw new IllegalArgumentException("库位仍是货品主拣货位，请先变更货品绑定");
-        db.update("UPDATE warehouse_locations SET level_id=?,location_code=?,slot_code=?,location_name=?,scan_code=?,location_type=?,note=? WHERE id=?",levelId,code(body.get("locationCode"),80,"库位编码"),slotCode,optional(body.get("locationName"),120,"库位名称"),optional(body.get("scanCode"),100,"扫码编码"),type,optional(body.get("note"),1000,"备注"),id);
+        db.update("UPDATE warehouse_locations SET level_id=?,location_code=?,slot_code=?,location_name=?,scan_code=?,location_type=?,note=? WHERE id=?",levelId,code(body.get("locationCode"),80,"库位编码"),slotCode,optional(body.get("locationName"),120,"库位名称"),scanCode(body,code(body.get("locationCode"),80,"库位编码"),before),type,optional(body.get("note"),1000,"备注"),id);
         audit(user,req,"location.update","warehouse_location",id,Map.of("before",before,"after",body));return ApiResponse.ok(Map.of("updated",true));
     }
 
@@ -270,6 +270,15 @@ public class WarehouseLocationsController {
         String sql="SELECT b.id,b.warehouse_goods_id warehouseGoodsId,g.goods_code goodsCode,g.goods_name goodsName,g.unit,b.location_id locationId,b.position_status positionStatus,CASE WHEN b.position_status='HISTORICAL_UNLOCATED' THEN '历史未定位' ELSE l.location_code END locationCode,l.location_type locationType,b.available_qty availableQty,b.locked_qty lockedQty,b.pending_putaway_qty pendingPutawayQty,b.abnormal_qty abnormalQty,b.updated_at updatedAt FROM warehouse_goods_location_balances b JOIN warehouse_goods g ON g.id=b.warehouse_goods_id LEFT JOIN warehouse_locations l ON l.id=b.location_id WHERE b.warehouse_id=?"+(goodsId==null?"":" AND b.warehouse_goods_id=?")+(locationId==null?"":" AND b.location_id=?")+" ORDER BY g.goods_code,b.position_status,b.location_id LIMIT 1000";
         List<Object> args=new ArrayList<>();args.add(warehouseId);if(goodsId!=null)args.add(goodsId);if(locationId!=null)args.add(locationId);
         return ApiResponse.ok(Map.of("items",db.queryForList(sql,args.toArray()),"basis","LOCATION_BALANCES_ONLY","legacySkuStockIncluded",false));
+    }
+
+    private static String scanCode(Map<String,Object> body,String locationCode,Map<String,Object> before){
+        if(!body.containsKey("scanCode") && before!=null && !Objects.equals(before.get("scanCode"),before.get("locationCode"))){
+            String custom=Objects.toString(before.get("scanCode"),"");
+            if(!custom.isBlank()) return custom;
+        }
+        String requested=optional(body.get("scanCode"),100,"扫码编码");
+        return requested==null ? locationCode : requested;
     }
 
     private Map<String,Object> lockedLocation(long id){return db.queryForMap("SELECT id,warehouse_id warehouseId,level_id levelId,location_code locationCode,slot_code slotCode,location_name locationName,scan_code scanCode,location_type locationType,status,note FROM warehouse_locations WHERE id=? FOR UPDATE",id);}
