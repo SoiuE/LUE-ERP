@@ -32,9 +32,9 @@ const formRef = ref<FormInstance>()
 const form = reactive({ username: '', password: '' })
 const rules: FormRules = { username: [{ required: true, message: '请输入用户名', trigger: 'blur' }], password: [{ required: true, message: '请输入密码', trigger: 'blur' }] }
 const loading = ref(false)
-const error = ref('')
-const router = useRouter()
 const route = useRoute()
+const error = ref(route.query.access==='none'?'当前账号尚未分配可访问的菜单，请联系管理员。':'')
+const router = useRouter()
 
 async function submit() {
   if (!formRef.value || loading.value) return
@@ -45,6 +45,7 @@ async function submit() {
     const result = await api<{ token: string; user: AuthUser }>('/api/auth/login', { method: 'POST', body: JSON.stringify(form) })
     saveToken(result.token)
     await router.replace(String(route.query.redirect || '/'))
+    if(route.query.access==='none') error.value='当前账号尚未分配可访问的菜单，请联系管理员。'
   } catch (err) { error.value = err instanceof Error ? err.message : '登录失败，请重试' }
   finally { loading.value = false }
 }

@@ -1,12 +1,13 @@
 <template>
   <section class="master-page">
+    <WarehouseDetail ref="inspector"/>
     <div class="management-head"><div><div class="eyebrow">PRODUCT DATA <span>/</span> WAREHOUSE GOODS</div><h1>仓库货品</h1><p>维护实际采购、存放和拣货的货品主档。此页面不会调整现有 SKU 库存。</p></div><el-button v-if="canManage" type="primary" @click="openCreate">＋ 新增货品</el-button></div>
     <div class="master-toolbar"><el-input v-model="q" clearable placeholder="搜索编码、名称、规格或条码" style="max-width:360px" @keyup.enter="search"/><el-select v-model="status" clearable placeholder="全部状态" @change="search"><el-option label="启用" value="ACTIVE"/><el-option label="停用" value="INACTIVE"/></el-select><el-button @click="search">查询</el-button></div>
     <WarehouseTable name="items" :user-id="props.user?.id" :data="items" :loading="loading" empty="暂无仓库货品"
-      identity="货品编码" :columns="['主图', '货品编码', '货品名称', '规格', '条码', '单位', '默认供应商', '参考采购价（人民币）', '状态', '库位', ...(canViewImages ? ['图片'] : []), ...(canManage ? ['操作'] : [])]" :total="total" :page="page" @paginate="paginate"
+      identity="货品编码" :columns="['主图', '货品编码', '货品名称', '规格', '条码', '单位', '默认供应商', '参考采购价（人民币）', '状态', ...(canViewLocations ? ['库位'] : []), ...(canViewImages ? ['图片'] : []), ...(canManage ? ['操作'] : [])]" :total="total" :page="page" @paginate="paginate"
       v-slot="{ shown, width, pin }">
       <el-table-column v-if="shown('主图')" label="主图" :width="width('主图', 80)"><template #default="s"><ProductReferenceImage :reference="goodsImages.get(s.row.id)" :label="s.row.goodsCode" /></template></el-table-column>
-      <el-table-column v-if="shown('货品编码')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品编码" :min-width="width('货品编码', 140)"/>
+      <el-table-column v-if="shown('货品编码')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品编码" :min-width="width('货品编码', 140)"><template #default="{row}"><el-button link type="primary" @click="inspectGoods(row)">{{ row.goodsCode }}</el-button></template></el-table-column>
       <el-table-column v-if="shown('货品名称')" prop="goodsName" label="货品名称" :min-width="width('货品名称', 180)"/>
       <el-table-column v-if="shown('规格')" prop="specification" label="规格" :min-width="width('规格', 140)"/>
       <el-table-column v-if="shown('条码')" prop="barcode" label="条码" :min-width="width('条码', 130)"/>
@@ -14,7 +15,7 @@
       <el-table-column v-if="shown('默认供应商')" prop="supplierName" label="默认供应商" :min-width="width('默认供应商', 130)"/>
       <el-table-column v-if="shown('参考采购价（人民币）')" prop="referencePurchasePrice" label="参考采购价（人民币）" :width="width('参考采购价（人民币）', 170)"><template #default="s">{{ Number(s.row.referencePurchasePrice||0).toFixed(4) }}</template></el-table-column>
       <el-table-column v-if="shown('状态')" label="状态" :width="width('状态', 90)"><template #default="s"><el-tag :type="s.row.status==='ACTIVE'?'success':'info'">{{ s.row.status==='ACTIVE'?'启用':'停用' }}</el-tag></template></el-table-column>
-      <el-table-column v-if="shown('库位')" label="库位" :width="width('库位', 80)"><template #default="s"><el-button v-if="canViewLocations" link type="primary" @click="router.push({path:'/warehouse-locations',query:{goodsId:s.row.id}})">查看</el-button></template></el-table-column>
+      <el-table-column v-if="canViewLocations && shown('库位')" label="库位" :width="width('库位', 80)"><template #default="s"><el-button v-if="canViewLocations" link type="primary" @click="router.push({path:'/warehouse-locations',query:{goodsId:s.row.id}})">查看</el-button></template></el-table-column>
       <el-table-column v-if="canViewImages && shown('图片')" label="图片" :width="width('图片', 90)"><template #default="s"><el-button link type="primary" @click="imageGoods=s.row">多图</el-button></template></el-table-column>
       <el-table-column v-if="canManage && shown('操作')" :fixed="pin ? 'right' : false" label="操作" :width="width('操作', 130)"><template #default="s"><el-button link type="primary" @click="openEdit(s.row)">编辑</el-button><el-button v-if="s.row.status==='ACTIVE'" link type="warning" @click="deactivate(s.row)">停用</el-button></template></el-table-column>
     </WarehouseTable>
@@ -23,8 +24,18 @@
   </section>
 </template>
 <script setup lang="ts">
+import WarehouseDetail from '../components/WarehouseDetail.vue'
+const inspector=ref<InstanceType<typeof WarehouseDetail>>()
+function inspectGoods(row:Item){
+  inspector.value?.show('仓库货品详情',{
+    货品编码:row.goodsCode,货品名称:row.goodsName,规格:row.specification,条码:row.barcode,
+    单位:row.unit,默认供应商:row.supplierName,'参考采购价（元）':row.referencePurchasePrice,
+    状态:row.status==='ACTIVE'?'启用':'停用',备注:row.note
+  })
+}
+
 import WarehouseTable from '../components/WarehouseTable.vue'
-import { computed,onMounted,reactive,ref } from 'vue'
+import { computed,onMounted,reactive,ref,watch } from 'vue'
 import { ElMessage,ElMessageBox } from 'element-plus'
 import { useRoute,useRouter } from 'vue-router'
 import { api,type AuthUser } from '../api'
@@ -37,7 +48,8 @@ type Item={id:number;goodsCode:string;goodsName:string;specification?:string;bar
 const items=ref<Item[]>([]),suppliers=ref<{id:number;supplierCode:string;supplierName:string}[]>([]),q=ref(''),status=ref(''),page=ref(1),pageSize=ref(20),total=ref(0),loading=ref(false),visible=ref(false),saving=ref(false),editingId=ref<number>()
 const imageGoods=ref<Item>(),imageVisible=computed({get:()=>!!imageGoods.value,set:value=>{if(!value)imageGoods.value=undefined}})
 const blank=()=>({goodsCode:'',goodsName:'',specification:'',barcode:'',unit:'个',defaultSupplierId:undefined as number|undefined,referencePurchasePrice:0,status:'ACTIVE',note:''});const form=reactive(blank())
-onMounted(()=>{started=true;if(route.query.q)q.value=String(route.query.q);load();loadSuppliers()})
+onMounted(()=>{started=true;if(route.query.q)q.value=String(route.query.q);load()})
+watch(canManage,allowed=>{if(allowed) void loadSuppliers();else suppliers.value=[]},{immediate:true})
 let requestId=0
 function paginate(next:number,size:number){
   if(page.value===next && pageSize.value===size) return

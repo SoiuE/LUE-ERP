@@ -1,11 +1,11 @@
 <template>
   <section v-if="route.path === '/'" class="welcome-page">
-    <div class="welcome-heading"><div><div class="eyebrow">LUE COMMERCE ERP <span> / </span> {{ title }}</div><h1>{{ greeting }}，{{ user?.displayName || '欢迎使用' }}</h1><p>欢迎回到 LUE ERP 管理后台。基础账户与权限已就绪。</p></div><div class="date-pill"><span>◷</span> {{ today }}</div></div>
-    <div class="welcome-banner"><div class="banner-copy"><div class="banner-label">YOUR WORKSPACE</div><h2>运营工作台已准备就绪</h2><p>登录身份、角色和菜单权限均由系统账户统一管理。</p></div><div class="banner-art"><div class="banner-ring ring-a"></div><div class="banner-ring ring-b"></div><div class="banner-glyph">L</div></div></div>
+    <div class="welcome-heading"><div><div class="eyebrow">LUE COMMERCE ERP <span> / </span> {{ title }}</div><h1>{{ greeting }}，{{ user?.displayName || '欢迎使用' }}</h1><p>欢迎回到 LUE ERP 管理后台。这里显示你有权处理的任务和业务入口。</p></div><div class="date-pill"><span>◷</span> {{ today }}</div></div>
+    <WorkspaceTasks :user="props.user"/>
     <div class="quick-work"><router-link v-for="item in quickWork" :key="item.path" :to="item.path" class="quick-work-card"><strong>{{ item.title }}</strong><span>{{ item.description }}</span><b>进入 →</b></router-link></div>
     <div class="section-heading"><div><h3>账户概览</h3><p>当前登录账户的访问范围</p></div><span class="live-label"><i></i> 实时</span></div>
     <div class="overview-grid"><article class="overview-card"><div class="card-top"><span>当前角色</span><div class="metric-icon violet">♙</div></div><strong class="role-value">{{ roleNames }}</strong><small>由管理员分配的系统角色</small></article><article class="overview-card"><div class="card-top"><span>菜单权限</span><div class="metric-icon blue">▤</div></div><strong class="metric-number">{{ user?.permissions.filter(p => p.startsWith('menu.')).length || 0 }}</strong><small>可访问的后台菜单</small></article><article class="overview-card"><div class="card-top"><span>账户状态</span><div class="metric-icon green">✓</div></div><strong class="status-value">正常</strong><small>账户已启用，可正常使用</small></article></div>
-    <div class="notice-row"><div class="notice-icon">✦</div><div><strong>基础权限框架已启用</strong><p>菜单按角色权限显示。后续业务模块将在对应开发阶段逐步加入。</p></div><span class="notice-tag">阶段 1</span></div>
+
   </section>
   <section v-else-if="route.path === '/users'" class="management-page">
     <div class="management-head"><div><div class="eyebrow">SYSTEM SETTINGS <span> / </span> USER ACCESS</div><h1>用户管理</h1><p>创建后台账户并为用户分配角色。</p></div><el-button v-if="canManageUsers" type="primary" @click="dialog = true">＋ 新建用户</el-button></div>
@@ -20,6 +20,7 @@
 .quick-work{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:10px;margin:18px 0 22px}.quick-work-card{display:flex;flex-direction:column;gap:7px;padding:15px;border:1px solid #eceef3;border-radius:10px;background:#fff;color:#303648;text-decoration:none;min-height:104px}.quick-work-card:hover{border-color:#bcb6f4;background:#fbfaff}.quick-work-card strong{font-size:14px}.quick-work-card span{font-size:12px;color:#8d93a2;line-height:1.5;flex:1}.quick-work-card b{font-size:12px;color:#6258d8}
 </style>
 <script setup lang="ts">
+import WorkspaceTasks from '../components/WorkspaceTasks.vue'
 import { computed, reactive, ref, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import type { AuthUser } from '../api'

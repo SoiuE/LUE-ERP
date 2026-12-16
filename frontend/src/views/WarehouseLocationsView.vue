@@ -1,5 +1,6 @@
 <template>
   <section class="master-page">
+    <WarehouseDetail ref="inspector"/>
     <div class="management-head"><div><div class="eyebrow">WAREHOUSE <span>/</span> LOCATIONS</div><h1>{{ initialTab==='stock'?'货品库位库存':'仓库库位' }}</h1><p>库位余额按仓库货品记录；未建账表示该货品尚无库位库存记录。</p></div></div>
     <div class="master-toolbar">
       <el-select v-model="warehouseId" placeholder="选择仓库" style="width:220px" @change="refresh"><el-option v-for="w in warehouses" :key="w.id" :label="`${w.warehouseName} · ${w.warehouseCode}`" :value="w.id"/></el-select>
@@ -13,7 +14,7 @@
         <WarehouseTable name="locations" :user-id="props.user?.id" :data="locations" :loading="loading" empty="暂无库位"
       identity="具体位置 / 库位编码" :columns="['具体位置 / 库位编码', '扫码编码', '类型', '状态', ...(canManage ? ['操作'] : [])]"
       v-slot="{ shown, width, pin }">
-      <el-table-column v-if="shown('具体位置 / 库位编码')" :fixed="pin ? 'left' : false" label="具体位置 / 库位编码" :min-width="width('具体位置 / 库位编码', 320)"><template #default="{row}"><LocationDisplay :location="row"/></template></el-table-column>
+      <el-table-column v-if="shown('具体位置 / 库位编码')" :fixed="pin ? 'left' : false" label="具体位置 / 库位编码" :min-width="width('具体位置 / 库位编码', 320)"><template #default="{row}"><LocationDisplay :location="row"/><el-button link type="primary" @click="inspectLocation(row)">详情</el-button></template></el-table-column>
       <el-table-column v-if="shown('扫码编码')" prop="scanCode" label="扫码编码" :min-width="width('扫码编码', 150)"/>
       <el-table-column v-if="shown('类型')" label="类型" :width="width('类型', 120)"><template #default="s">{{ typeLabel(s.row.locationType) }}</template></el-table-column>
       <el-table-column v-if="shown('状态')" label="状态" :width="width('状态', 90)"><template #default="s"><el-tag :type="s.row.status==='ACTIVE'?'success':'info'">{{ s.row.status==='ACTIVE'?'启用':'停用' }}</el-tag></template></el-table-column>
@@ -24,7 +25,7 @@
       identity="货品" :columns="['参考图', '货品', '名称', '具体位置', '用途', '状态', ...(canManage ? ['操作'] : [])]"
       v-slot="{ shown, width, pin }">
       <el-table-column v-if="shown('参考图')" label="参考图" :width="width('参考图', 76)"><template #default="{row}"><ProductReferenceImage :reference="goodsImages.get(row.warehouseGoodsId)" :label="row.goodsCode" /></template></el-table-column>
-      <el-table-column v-if="shown('货品')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品" :min-width="width('货品', 160)"/>
+      <el-table-column v-if="shown('货品')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品" :min-width="width('货品', 160)"><template #default="{row}"><el-button link type="primary" @click="inspectBinding(row)">{{ row.goodsCode }}</el-button></template></el-table-column>
       <el-table-column v-if="shown('名称')" prop="goodsName" label="名称" :min-width="width('名称', 160)"/>
       <el-table-column v-if="shown('具体位置')" label="具体位置" :min-width="width('具体位置', 300)"><template #default="{row}"><LocationDisplay :location="row"/></template></el-table-column>
       <el-table-column v-if="shown('用途')" label="用途" :width="width('用途', 120)"><template #default="s">{{ s.row.isPrimaryPick?'主拣货位':'其他存储位' }}</template></el-table-column>
@@ -35,7 +36,7 @@
       identity="货品编码" :columns="['参考图', '货品编码', '名称', '建账状态', '可用', '锁定', '仓级待入', '仓级待出', '待上架', '异常', '历史未定位']"
       v-slot="{ shown, width, pin }">
       <el-table-column v-if="shown('参考图')" label="参考图" :width="width('参考图', 76)"><template #default="{row}"><ProductReferenceImage :reference="goodsImages.get(row.warehouseGoodsId)" :label="row.goodsCode" /></template></el-table-column>
-      <el-table-column v-if="shown('货品编码')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品编码" :min-width="width('货品编码', 150)"/>
+      <el-table-column v-if="shown('货品编码')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品编码" :min-width="width('货品编码', 150)"><template #default="{row}"><el-button link type="primary" @click="inspectSummary(row)">{{ row.goodsCode }}</el-button></template></el-table-column>
       <el-table-column v-if="shown('名称')" prop="goodsName" label="名称" :min-width="width('名称', 160)"/>
       <el-table-column v-if="shown('建账状态')" label="建账状态" :width="width('建账状态', 110)"><template #default="s"><el-tag :type="Number(s.row.balanceRows)?'success':'info'">{{ Number(s.row.balanceRows)?'已建账':'未建账' }}</el-tag></template></el-table-column>
       <el-table-column v-if="shown('可用')" label="可用" :width="width('可用', 105)"><template #default="s">{{ qty(s.row,'availableQty') }}</template></el-table-column>
@@ -49,7 +50,7 @@
       identity="货品" :columns="['参考图', '货品', '库位 / 历史未定位', '可用', '锁定', '待上架', '异常', '更新时间']"
       v-slot="{ shown, width, pin }">
       <el-table-column v-if="shown('参考图')" label="参考图" :width="width('参考图', 76)"><template #default="{row}"><ProductReferenceImage :reference="goodsImages.get(Number(row.warehouseGoodsId))" :label="String(row.goodsCode)" /></template></el-table-column>
-      <el-table-column v-if="shown('货品')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品" :min-width="width('货品', 145)"/>
+      <el-table-column v-if="shown('货品')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品" :min-width="width('货品', 145)"><template #default="{row}"><el-button link type="primary" @click="inspectBalance(row)">{{ row.goodsCode }}</el-button></template></el-table-column>
       <el-table-column v-if="shown('库位 / 历史未定位')" label="库位 / 历史未定位" :min-width="width('库位 / 历史未定位', 300)"><template #default="{row}"><LocationDisplay :location="row"/></template></el-table-column>
       <el-table-column v-if="shown('可用')" label="可用" :width="width('可用', 105)"><template #default="s">{{ s.row.availableQty }}</template></el-table-column>
       <el-table-column v-if="shown('锁定')" prop="lockedQty" label="锁定" :width="width('锁定', 105)"/>
@@ -64,6 +65,36 @@
   </section>
 </template>
 <script setup lang="ts">
+import WarehouseDetail from '../components/WarehouseDetail.vue'
+const inspector=ref<InstanceType<typeof WarehouseDetail>>()
+function inspectLocation(row:Location){
+  inspector.value?.show('库位详情',{
+    库位编码:row.locationCode,库位名称:row.locationName,完整位置:locationLabel(row),
+    区域:row.areaCode,货架:row.shelfCode,层:row.levelCode,位:row.slotCode,
+    扫码编码:row.scanCode,类型:locationTypeName(row.locationType),状态:row.status==='ACTIVE'?'启用':'停用',备注:row.note
+  })
+}
+function inspectBinding(row:Assignment){
+  inspector.value?.show('货品位点绑定',{
+    货品编码:row.goodsCode,货品名称:row.goodsName,库位:locationLabel(row),
+    用途:row.isPrimaryPick?'主拣货位':'其他存储位',状态:row.status==='ACTIVE'?'启用':'停用'
+  })
+}
+function inspectSummary(row:Summary){
+  inspector.value?.show('库存汇总',{
+    货品编码:row.goodsCode,货品名称:row.goodsName,建账状态:Number(row.balanceRows)?'已建账':'未建账',
+    可用:qty(row,'availableQty'),锁定:qty(row,'lockedQty'),仓级待入:qty(row,'pendingInboundQty'),
+    仓级待出:qty(row,'pendingOutboundQty'),待上架:qty(row,'pendingPutawayQty'),
+    异常:qty(row,'abnormalQty'),历史未定位:qty(row,'historicalUnlocatedQty')
+  })
+}
+function inspectBalance(row:Record<string,unknown>){
+  inspector.value?.show('库位余额',{
+    货品编码:row.goodsCode,库位:locationLabel(row),可用:row.availableQty,锁定:row.lockedQty,
+    待上架:row.pendingPutawayQty,异常:row.abnormalQty,更新时间:row.updatedAt
+  })
+}
+
 import WarehouseTable from '../components/WarehouseTable.vue'
 import LocationDisplay from '../components/LocationDisplay.vue'
 import LocationSelect from '../components/LocationSelect.vue'

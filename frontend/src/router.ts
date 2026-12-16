@@ -1,3 +1,4 @@
+import { landingPage } from './utils/workspace'
 import { createRouter, createWebHistory } from 'vue-router'
 import { api, clearToken, getToken, type AuthUser } from './api'
 import LoginView from './views/LoginView.vue'
@@ -59,10 +60,17 @@ const router = createRouter({
   ],
 })
 
+function destination(user:AuthUser) {
+  const path=landingPage(user.permissions,router.getRoutes())
+  if(path) return path
+  clearToken()
+  return {path:'/login',query:{access:'none'}}
+}
+
 router.beforeEach(async (to) => {
   if (to.meta.public) {
     if (getToken()) {
-      try { const user=await api<AuthUser>('/api/auth/me'); return user.permissions.includes('menu.dashboard')?'/':user.permissions.includes('menu.mobile')?'/mobile':'/login' } catch { clearToken() }
+      try { const user=await api<AuthUser>('/api/auth/me'); return destination(user) } catch { clearToken() }
     }
     return true
   }
@@ -70,7 +78,7 @@ router.beforeEach(async (to) => {
   try {
     const user = await api<AuthUser>('/api/auth/me')
     const required = (to.meta.permissions as string[]|undefined) || (to.meta.permission ? [String(to.meta.permission)] : [])
-    if (required.some(permission=>!user.permissions.includes(permission))) return user.permissions.includes('menu.dashboard')?'/':user.permissions.includes('menu.mobile')?'/mobile':'/login'
+    if (required.some(permission=>!user.permissions.includes(permission))) return destination(user)
     return true
   } catch { clearToken(); return '/login' }
 })
