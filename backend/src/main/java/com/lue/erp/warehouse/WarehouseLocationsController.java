@@ -23,6 +23,99 @@ public class WarehouseLocationsController {
         this.db = db; this.auth = auth; this.json = json;
     }
 
+    public record RackPlan(long warehouseId,String area,String shelf,String category,long start,long end,
+                           List<Integer> widths,boolean topDown,boolean rightFirst) {}
+    public record Cell(String code,String address,int level,int slot,String state) {}
+    private static final Map<String,String> ZONES=Map.of(
+            "RC","日常存放区","BH","备货区","TT","淘汰品区","PT","平台退回区","CC","采购残次区","TG","待退供应商区");
+
+    @PostMapping("/rack-plan")
+    @Transactional(isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public ApiResponse<Map<String,Object>> rackPlan(@RequestBody RackPlan plan,
+            @RequestParam(defaultValue="false") boolean save,@AuthenticationPrincipal AuthUser user,HttpServletRequest req) {
+        manage(user);
+        long wid=plan.warehouseId();
+        String area=code(plan.area(),2,"区域"),shelf=code(plan.shelf(),32,"货架"),category=code(plan.category(),16,"品类");
+        var widths=plan.widths();
+        if(!ZONES.containsKey(area) || !shelf.matches("[A-Z0-9]+(-[A-Z0-9]+)*") ||
+                !category.matches("[A-Z][A-Z0-9]*") || plan.start()<1 || plan.end()<plan.start() || plan.end()>999999999L
+                || widths==null || widths.isEmpty() || widths.size()>100 ||
+                widths.stream().anyMatch(n->n==null || n<1 || n>500) || widths.stream().mapToInt(Integer::intValue).sum()>1000)
+            throw new IllegalArgumentException("请检查区域、货架、品类和号段，每次最多 100 层、每层 500 格、合计 1000 格");
+        if(save) db.queryForList("SELECT id FROM warehouses WHERE id=? FOR UPDATE",wid);
+        warehouse(wid,true);
+        if("RC".equals(area) && db.queryForList("SELECT id FROM goods_categories WHERE code=? AND enabled=TRUE",category).isEmpty())
+            throw new IllegalArgumentException("请先在仓库货品中启用对应品类");
+        String type=switch(area){case "RC"->"PRIMARY_PICK";case "BH"->"STORAGE";default->"QUARANTINE";};
+        var nodes=db.queryForList("""
+            SELECT id,parent_key,node_code,node_name FROM warehouse_location_nodes WHERE warehouse_id=?
+            """+(save?" FOR UPDATE":""),wid);
+        Map<String,Long> ids=new HashMap<>();
+        for(var node:nodes){
+            String key=node.get("parent_key")+"/"+node.get("node_code").toString().toUpperCase(Locale.ROOT);
+            if(key.equals("0/"+area) && !ZONES.get(area).equals(node.get("node_name")))
+                throw new IllegalArgumentException("已有同编码区域，请先核对区域名称与用途");
+            ids.put(key,((Number)node.get("id")).longValue());
+        }
+        var locations=db.queryForList("""
+            SELECT level_id,slot_code,location_code,scan_code,location_type,status
+            FROM warehouse_locations WHERE warehouse_id=?
+            """+(save?" FOR UPDATE":""),wid);
+        Set<String> occupied=new HashSet<>();
+        Map<String,Map<String,Object>> positions=new HashMap<>();
+        for(var row:locations){
+            occupied.add(row.get("location_code").toString().toUpperCase(Locale.ROOT));
+            occupied.add(Objects.toString(row.get("scan_code"),"").toUpperCase(Locale.ROOT));
+            positions.put(row.get("level_id")+"/"+row.get("slot_code"),row);
+        }
+        List<Cell> cells=new ArrayList<>();
+        long serial=plan.start();
+        int added=0;
+        for(int index=0;index<widths.size() && serial<=plan.end();index++){
+            int level=plan.topDown()?widths.size()-index:index+1;
+            int width=widths.get(level-1);
+            String levelCode=pad(level);
+            Long root=ids.get("0/"+area),rack=ids.get(root+"/"+shelf),levelId=ids.get(rack+"/"+levelCode);
+            for(int col=0;col<width && serial<=plan.end();col++,serial++){
+                int slot=plan.rightFirst()?width-col:col+1;
+                String address=area+"-"+shelf+"-"+levelCode+"-"+pad(slot);
+                String label=("RC".equals(area)?category:area+"-"+category)+"-"+String.format(Locale.ROOT,"%04d",serial);
+                var at=positions.get(levelId+"/"+pad(slot));
+                String state="可新增";
+                if(at!=null){
+                    state="INACTIVE".equals(at.get("status"))?"已停用":
+                        label.equals(at.get("location_code")) && type.equals(at.get("location_type"))?"已建":"位置冲突";
+                } else if(occupied.contains(label)) state="编码冲突";
+                if(save && state.equals("可新增")){
+                    root=rackNode(ids,wid,null,"AREA",area,ZONES.get(area),user,req);
+                    rack=rackNode(ids,wid,root,"SHELF",shelf,shelf+" 货架",user,req);
+                    levelId=rackNode(ids,wid,rack,"LEVEL",levelCode,"第 "+level+" 层",user,req);
+                    db.update("""
+                        INSERT INTO warehouse_locations(warehouse_id,level_id,location_code,slot_code,location_name,location_type,created_by)
+                        VALUES (?,?,?,?,?,?,?)
+                        """,wid,levelId,label,pad(slot),address,type,user.id());
+                    added++;
+                    state="已建";
+                }
+                cells.add(new Cell(label,address,level,slot,state));
+            }
+        }
+        if(save && added>0) audit(user,req,"location.rack.create","warehouse",wid,Map.of("plan",plan,"cells",cells));
+        return ApiResponse.ok(Map.of("cells",cells,"added",added,"remaining",plan.end()-serial+1,"next",serial));
+    }
+
+    private static String pad(int number){return String.format(Locale.ROOT,"%02d",number);}
+
+    private long rackNode(Map<String,Long> ids,long warehouse,Long parent,String kind,String code,String name,
+                          AuthUser user,HttpServletRequest req){
+        String key=Objects.requireNonNullElse(parent,0L)+"/"+code;
+        return ids.computeIfAbsent(key,k->{
+            Map<String,Object> input=new HashMap<>(Map.of("warehouseId",warehouse,"nodeKind",kind,"nodeCode",code,"nodeName",name));
+            input.put("parentId",parent);
+            return ((Number)createNode(input,user,req).data().get("id")).longValue();
+        });
+    }
+
     @GetMapping("/warehouses")
     public ApiResponse<Map<String,Object>> warehouses(@AuthenticationPrincipal AuthUser user) {
         lookupView(user);

@@ -2,6 +2,9 @@ package com.lue.erp.masterdata;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lue.erp.auth.AuthService;
+import com.lue.erp.warehouse.WarehouseLocationsController;
+import com.lue.erp.warehouse.WarehouseLocationsController.RackPlan;
+import com.lue.erp.warehouse.WarehouseLocationsController.Cell;
 import com.lue.erp.auth.AuthUser;
 import com.lue.erp.common.api.ApiExceptionHandler;
 import org.flywaydb.core.Flyway;
@@ -52,6 +55,9 @@ class WarehouseGoodsAcceptanceTest {
         @Bean JdbcTemplate jdbc(DataSource ds){return new JdbcTemplate(ds);}
         @Bean DataSourceTransactionManager transactions(DataSource ds){return new DataSourceTransactionManager(ds);}
         @Bean AuthService auth(JdbcTemplate jdbc){return new AuthService(jdbc,new BCryptPasswordEncoder());}
+        @Bean WarehouseLocationsController racks(JdbcTemplate db,AuthService auth){
+            return new WarehouseLocationsController(db,auth,new ObjectMapper());
+        }
         @Bean SalesSpecController sales(JdbcTemplate db,AuthService auth,WarehouseGoodsController goods){
             return new SalesSpecController(db,auth,goods,new com.lue.erp.mapping.ShopSkuMappingService(db,auth,new ObjectMapper()));
         }
@@ -116,6 +122,32 @@ class WarehouseGoodsAcceptanceTest {
         assertEquals(2,db.queryForObject("SELECT COUNT(*) FROM shop_sku_mappings WHERE sku_id=?",Integer.class,result.get("skuId")));
         assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM sku_composition_items WHERE warehouse_goods_id=? AND quantity=2",Integer.class,id));
         assertThrows(IllegalArgumentException.class,()->sales.generate(id,new SalesSpecController.Input("2Rolls",BigDecimal.ONE,List.of(a),"JIT"),admin,request));
+    }
+
+    @Test void rackPreviewReservesNeitherInventoryNorSerialNumbers(){
+        var racks=context.getBean(WarehouseLocationsController.class);
+        var first=new RackPlan(1,"RC","TZ-A","TZ",1,50,List.of(10,10,10,10,10),false,false);
+        assertThrows(AccessDeniedException.class,()->racks.rackPlan(first,true,denied,request));
+        var before=db.queryForList("SELECT * FROM goods_categories");
+        var cells=(List<?>)racks.rackPlan(first,false,admin,request).data().get("cells");
+        assertEquals(new Cell("TZ-0017","RC-TZ-A-02-07",2,7,"可新增"),cells.get(16));
+        assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM warehouse_locations",Integer.class));
+        assertEquals(50,racks.rackPlan(first,true,admin,request).data().get("added"));
+        assertEquals(0,racks.rackPlan(first,true,admin,request).data().get("added"));
+        var other=new RackPlan(1,"RC","TZ-B","TZ",50,100,List.of(8,10,12,10,10),false,false);
+        var plan=racks.rackPlan(other,true,admin,request).data();
+        assertEquals(49,plan.get("added"));
+        assertEquals(1L,plan.get("remaining"));
+        var saved=(List<?>)plan.get("cells");
+        assertEquals(new Cell("TZ-0050","RC-TZ-B-01-01",1,1,"编码冲突"),saved.get(0));
+        assertEquals(new Cell("TZ-0058","RC-TZ-B-02-01",2,1,"已建"),saved.get(8));
+        assertEquals(before,db.queryForList("SELECT * FROM goods_categories"));
+        assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_balances",Integer.class));
+        for(String zone:List.of("BH","TT","PT","CC","TG")){
+            var reverse=new RackPlan(1,zone,"A","TZ",1,1,List.of(1,3),true,true);
+            var created=(List<?>)racks.rackPlan(reverse,true,admin,request).data().get("cells");
+            assertEquals(new Cell(zone+"-TZ-0001",zone+"-A-02-03",2,3,"已建"),created.get(0));
+        }
     }
 
     @AfterAll void close() {

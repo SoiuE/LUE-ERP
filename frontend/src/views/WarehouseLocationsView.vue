@@ -10,7 +10,7 @@
     </div>
     <el-tabs v-model="tab" @tab-change="refresh">
       <el-tab-pane label="库位档案" name="locations" v-if="canViewLocations">
-        <div class="master-toolbar"><el-input v-model="locationQuery" clearable placeholder="搜索仓库、区域、货架、层、位或编码" style="max-width:320px" @keyup.enter="loadLocations"/><el-button @click="loadLocations">筛选</el-button><el-button v-if="canManage" @click="openNode">新增区域 / 货架 / 层</el-button><el-button v-if="canManage" type="primary" @click="openLocation()">新增库位</el-button></div>
+        <div class="master-toolbar"><el-input v-model="locationQuery" clearable placeholder="搜索仓库、区域、货架、层、位或编码" style="max-width:320px" @keyup.enter="loadLocations"/><el-button @click="loadLocations">筛选</el-button><RackPlanner v-if="canManage" :warehouse-id="warehouseId" @changed="refresh"/><el-button v-if="canManage" @click="openNode">新增区域 / 货架 / 层</el-button><el-button v-if="canManage" type="primary" @click="openLocation()">新增库位</el-button></div>
         <WarehouseTable name="locations" :user-id="props.user?.id" :data="locations" :loading="loading" empty="暂无库位"
       identity="具体位置 / 库位编码" :columns="['具体位置 / 库位编码', '扫码编码', '类型', '状态', ...(canManage ? ['操作'] : [])]"
       v-slot="{ shown, width, pin }">
@@ -65,6 +65,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import RackPlanner from '../components/RackPlanner.vue'
 import WarehouseDetail from '../components/WarehouseDetail.vue'
 const inspector=ref<InstanceType<typeof WarehouseDetail>>()
 function inspectLocation(row:Location){
