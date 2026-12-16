@@ -40,6 +40,7 @@ public class ShopSkuMappingService {
     @Transactional
     public Map<String,Object> create(Map<String,Object> body, AuthUser actor, HttpServletRequest request) {
         Map<String,Object> value=clean(body);value.putIfAbsent("defaultOrderMode","JIT");value.putIfAbsent("status","ACTIVE");validate(value,true);
+        PlatformSkuRegistry.reserve(jdbc,value.get("shopId"),value.get("platformSku"));
         jdbc.update("INSERT INTO shop_sku_mappings(shop_id,platform_sku,platform_product_id,platform_product_name,sku_id,default_order_mode,status) VALUES (?,?,?,?,?,?,?)",
             value.get("shopId"),value.get("platformSku"),value.get("platformProductId"),value.get("platformProductName"),value.get("skuId"),value.get("defaultOrderMode"),value.get("status"));
         Long id=jdbc.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
@@ -50,8 +51,12 @@ public class ShopSkuMappingService {
     @Transactional
     public void update(long id, Map<String,Object> body, AuthUser actor, HttpServletRequest request) {
         Map<String,Object> value=clean(body);
-        Map<String,Object> current=jdbc.queryForMap("SELECT shop_id AS shopId,platform_sku AS platformSku,platform_product_id AS platformProductId,platform_product_name AS platformProductName,sku_id AS skuId,default_order_mode AS defaultOrderMode,status FROM shop_sku_mappings WHERE id=? AND is_deleted=FALSE",id);
+        Map<String,Object> current=jdbc.queryForMap("SELECT shop_id AS shopId,platform_sku AS platformSku,platform_product_id AS platformProductId,platform_product_name AS platformProductName,sku_id AS skuId,default_order_mode AS defaultOrderMode,status FROM shop_sku_mappings WHERE id=? AND is_deleted=FALSE FOR UPDATE",id);
+        String previous=String.valueOf(current.get("platformSku"));
+        String shop=String.valueOf(current.get("shopId"));
         current.putAll(value);validate(current,false);
+        if(!previous.equals(current.get("platformSku")) || !shop.equals(String.valueOf(current.get("shopId"))))
+            PlatformSkuRegistry.reserve(jdbc,current.get("shopId"),current.get("platformSku"));
         int changed=jdbc.update("UPDATE shop_sku_mappings SET shop_id=?,platform_sku=?,platform_product_id=?,platform_product_name=?,sku_id=?,default_order_mode=?,status=? WHERE id=? AND is_deleted=FALSE",
             current.get("shopId"),current.get("platformSku"),current.get("platformProductId"),current.get("platformProductName"),current.get("skuId"),current.get("defaultOrderMode"),current.get("status"),id);
         if(changed==0)throw new IllegalArgumentException("映射不存在或已删除");

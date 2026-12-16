@@ -281,7 +281,7 @@ public class ImportCenterService {
         Long id=jdbc.query("SELECT id FROM shop_sku_mappings WHERE shop_id=? AND platform_sku=? AND status='ACTIVE' AND is_deleted=FALSE",rs->rs.next()?rs.getLong(1):null,shop,str(v.get("platform_sku")));
         String mode=str(v.get("default_order_mode"));String status=str(v.get("status"));
         if(id!=null&&!force)throw new IllegalArgumentException("店铺平台 SKU 已有有效映射："+v.get("platform_sku"));
-        if(id==null){jdbc.update("INSERT INTO shop_sku_mappings(shop_id,platform_sku,platform_product_id,platform_product_name,sku_id,default_order_mode,status) VALUES (?,?,?,?,?,?,?)",shop,v.get("platform_sku"),v.get("platform_product_id"),v.get("platform_product_name"),sku,mode,status);id=jdbc.queryForObject("SELECT LAST_INSERT_ID()",Long.class);}
+        if(id==null){com.lue.erp.mapping.PlatformSkuRegistry.reserve(jdbc,shop,v.get("platform_sku"));jdbc.update("INSERT INTO shop_sku_mappings(shop_id,platform_sku,platform_product_id,platform_product_name,sku_id,default_order_mode,status) VALUES (?,?,?,?,?,?,?)",shop,v.get("platform_sku"),v.get("platform_product_id"),v.get("platform_product_name"),sku,mode,status);id=jdbc.queryForObject("SELECT LAST_INSERT_ID()",Long.class);}
         else jdbc.update("UPDATE shop_sku_mappings SET platform_product_id=?,platform_product_name=?,sku_id=?,default_order_mode=?,status=? WHERE id=?",v.get("platform_product_id"),v.get("platform_product_name"),sku,mode,status,id);
         return id;
     }

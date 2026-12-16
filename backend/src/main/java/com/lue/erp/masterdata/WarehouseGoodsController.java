@@ -35,6 +35,63 @@ public class WarehouseGoodsController {
         return ApiResponse.ok(result);
     }
 
+    @GetMapping("/api/warehouse-goods/categories")
+    public ApiResponse<Map<String,Object>> categories(@AuthenticationPrincipal AuthUser user) {
+        viewGoods(user);
+        return ApiResponse.ok(Map.of("items",db.queryForList("""
+            SELECT c.id,c.code,c.name,c.enabled,c.next_number nextNumber,
+              (SELECT COUNT(*) FROM goods_code_issues i WHERE i.category_id=c.id) issued
+            FROM goods_categories c ORDER BY c.code
+            """)));
+    }
+
+    @PostMapping("/api/warehouse-goods/categories") @Transactional
+    public ApiResponse<Map<String,Object>> category(@RequestBody Map<String,Object> body,
+            @AuthenticationPrincipal AuthUser user,HttpServletRequest req) {
+        manageGoods(user);
+        String name=required(body,"name");
+        maxLength(name,80,"品类名称");
+        long id;
+        if(body.get("id")==null) {
+            String code=required(body,"code").toUpperCase(Locale.ROOT);
+            if(!code.matches("[A-Z][A-Z0-9]{0,15}")) throw new IllegalArgumentException("品类代码须为字母开头的 1 到 16 位英文或数字");
+            db.update("INSERT INTO goods_categories(code,name) VALUES (?,?)",code,name);
+            id=lastId();
+        } else {
+            id=number(body.get("id"),"品类");
+            if(!(body.get("enabled") instanceof Boolean enabled)) throw new IllegalArgumentException("缺少品类启用状态");
+            if(db.queryForList("SELECT id FROM goods_categories WHERE id=? FOR UPDATE",id).isEmpty())
+                throw new IllegalArgumentException("品类不存在");
+            db.update("UPDATE goods_categories SET name=?,enabled=? WHERE id=?",name,enabled,id);
+        }
+        audit(user,req,"goods_category.save","goods_category",id,body);
+        return ApiResponse.ok(Map.of("id",id));
+    }
+
+    private record Issue(long category,long serial,String code,String key) {}
+
+    private Issue allocate(long category,String key) {
+        if(!key.matches("[A-Za-z0-9-]{16,64}")) throw new IllegalArgumentException("请刷新后重新申请编号");
+        var categories=db.queryForList("SELECT code,next_number FROM goods_categories WHERE id=? AND enabled=TRUE FOR UPDATE",category);
+        if(categories.isEmpty()) throw new IllegalArgumentException("请选择有效品类");
+        var row=categories.get(0);
+        String prefix=row.get("code")+"-";
+        long serial=((Number)row.get("next_number")).longValue();
+        String code;
+        do {
+            code=prefix+String.format(Locale.ROOT,"%04d",serial);
+            serial=Math.incrementExact(serial);
+        } while(!db.queryForList("SELECT id FROM warehouse_goods WHERE goods_code=? FOR UPDATE",code).isEmpty());
+        db.update("UPDATE goods_categories SET next_number=? WHERE id=?",serial,category);
+        return new Issue(category,serial-1,code,key);
+    }
+
+    private void checkManualCode(String code){
+        if(code.matches("[A-Z][A-Z0-9]{0,15}-[0-9]{4,}(-V[0-9]+)?"))
+            throw new IllegalArgumentException("标准货品码由品类自动分配，请勿手填");
+    }
+
+
     @GetMapping("/api/warehouse-goods")
     public ApiResponse<Map<String,Object>> goods(@RequestParam(defaultValue="1") int page,
             @RequestParam(defaultValue="20") int pageSize, @RequestParam(required=false) String q,
@@ -46,7 +103,7 @@ public class WarehouseGoodsController {
         if(status!=null&&!status.isBlank()){where+=" AND g.status=?";args.add(status);}
         Long total=db.queryForObject("SELECT COUNT(*) FROM warehouse_goods g"+where,Long.class,args.toArray());
         args.add(s);args.add((p-1)*s);
-        List<Map<String,Object>> items=db.queryForList("SELECT g.id,g.goods_code goodsCode,g.goods_name goodsName,g.specification,g.barcode,g.unit,g.default_supplier_id defaultSupplierId,s.supplier_name supplierName,g.reference_purchase_price referencePurchasePrice,g.status,g.note,g.created_at createdAt,g.updated_at updatedAt FROM warehouse_goods g LEFT JOIN suppliers s ON s.id=g.default_supplier_id"+where+" ORDER BY g.goods_code LIMIT ? OFFSET ?",args.toArray());
+        List<Map<String,Object>> items=db.queryForList("SELECT g.id,g.goods_code goodsCode,c.name categoryName,c.code categoryCode,i.category_id categoryId,i.display_code displayCode,i.generation,g.goods_name goodsName,g.specification,g.barcode,g.unit,g.default_supplier_id defaultSupplierId,s.supplier_name supplierName,g.reference_purchase_price referencePurchasePrice,g.status,g.note,g.created_at createdAt,g.updated_at updatedAt FROM warehouse_goods g LEFT JOIN goods_code_issues i ON i.goods_id=g.id LEFT JOIN goods_categories c ON c.id=i.category_id LEFT JOIN suppliers s ON s.id=g.default_supplier_id"+where+" ORDER BY g.goods_code LIMIT ? OFFSET ?",args.toArray());
         return ApiResponse.ok(Map.of("items",items,"total",Objects.requireNonNullElse(total,0L),"page",p,"pageSize",s));
     }
 
@@ -56,20 +113,52 @@ public class WarehouseGoodsController {
         return ApiResponse.ok(Map.of("suppliers",db.queryForList("SELECT id,supplier_code supplierCode,supplier_name supplierName FROM suppliers WHERE status='ACTIVE' AND is_deleted=FALSE ORDER BY supplier_name")));
     }
 
-    @PostMapping("/api/warehouse-goods") @Transactional
+    @PostMapping("/api/warehouse-goods") @Transactional(isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
     public ApiResponse<Map<String,Object>> createGoods(@RequestBody Map<String,Object> b,@AuthenticationPrincipal AuthUser u,HttpServletRequest req) {
-        manageGoods(u); validateGoods(b); String code=required(b,"goodsCode").toUpperCase(Locale.ROOT),name=required(b,"goodsName"),unit=required(b,"unit");
+        manageGoods(u);
+        Issue issue=null;
+        if(b.get("categoryId")!=null) {
+            long category=number(b.get("categoryId"),"品类");
+            String key=required(b,"requestKey");
+            var locked=db.queryForList("SELECT id FROM goods_categories WHERE id=? FOR UPDATE",category);
+            if(locked.isEmpty()) throw new IllegalArgumentException("品类不存在");
+            var prior=db.queryForList("""
+                SELECT i.goods_id id,i.category_id categoryId,g.goods_code goodsCode,g.goods_name goodsName
+                FROM goods_code_issues i JOIN warehouse_goods g ON g.id=i.goods_id WHERE i.request_key=? FOR UPDATE
+                """,key);
+            if(!prior.isEmpty()){
+                var old=prior.get(0);
+                if(((Number)old.get("categoryId")).longValue()!=category || !required(b,"goodsName").equals(old.get("goodsName")))
+                    throw new IllegalArgumentException("本次请求已关联其他货品，请重新打开新增窗口");
+                return ApiResponse.ok(old);
+            }
+            issue=allocate(category,key);
+            b=new HashMap<>(b);
+            b.put("goodsCode",issue.code());
+        } else checkManualCode(required(b,"goodsCode").toUpperCase(Locale.ROOT));
+        validateGoods(b); String code=required(b,"goodsCode").toUpperCase(Locale.ROOT),name=required(b,"goodsName"),unit=required(b,"unit");
         BigDecimal price=nonNegative(b.getOrDefault("referencePurchasePrice",BigDecimal.ZERO),"参考采购价");
         Long supplier=optionalLong(b.get("defaultSupplierId")); if(supplier!=null) requireSupplier(supplier);
         String spec=text(b.get("specification")),barcode=text(b.get("barcode")),note=text(b.get("note")); String status=status(b.get("status"));
         db.update("INSERT INTO warehouse_goods(goods_code,goods_name,specification,barcode,unit,default_supplier_id,reference_purchase_price,status,note,created_by) VALUES (?,?,?,?,?,?,?,?,?,?)",code,name,spec,barcode,unit,supplier,price,status,note,u.id());
-        long id=lastId(); audit(u,req,"warehouse_goods.create","warehouse_goods",id,b); return ApiResponse.ok(Map.of("id",id));
+        long id=lastId();
+        if(issue!=null) db.update("""
+            INSERT INTO goods_code_issues(goods_id,category_id,serial_no,display_code,request_key)
+            VALUES (?,?,?,?,?)
+            """,id,issue.category(),issue.serial(),code,issue.key());
+        audit(u,req,"warehouse_goods.create","warehouse_goods",id,b);
+        return ApiResponse.ok(Map.of("id",id,"goodsCode",code));
     }
 
     @PutMapping("/api/warehouse-goods/{id}") @Transactional
     public ApiResponse<Map<String,Boolean>> updateGoods(@PathVariable long id,@RequestBody Map<String,Object> b,@AuthenticationPrincipal AuthUser u,HttpServletRequest req) {
         manageGoods(u); validateGoods(b); existsGoods(id); Map<String,Object> before=db.queryForMap("SELECT goods_code goodsCode,goods_name goodsName,specification,barcode,unit,default_supplier_id defaultSupplierId,reference_purchase_price referencePurchasePrice,status,note FROM warehouse_goods WHERE id=? FOR UPDATE",id);
         String code=required(b,"goodsCode").toUpperCase(Locale.ROOT),name=required(b,"goodsName"),unit=required(b,"unit");
+        if(!code.equals(before.get("goodsCode"))){
+            if(!db.queryForList("SELECT goods_id FROM goods_code_issues WHERE goods_id=?",id).isEmpty())
+                throw new IllegalArgumentException("已发放的货品编码不可变更");
+            checkManualCode(code);
+        }
         if(!unit.equals(before.get("unit"))&&!db.queryForList("SELECT id FROM sku_composition_items WHERE warehouse_goods_id=? LIMIT 1 FOR SHARE",id).isEmpty())throw new IllegalArgumentException("该货品已被组成清单引用，不能修改单位；请新建货品以保留历史用量口径");
         BigDecimal price=nonNegative(b.getOrDefault("referencePurchasePrice",BigDecimal.ZERO),"参考采购价");
         Long supplier=optionalLong(b.get("defaultSupplierId")); if(supplier!=null)requireSupplier(supplier);

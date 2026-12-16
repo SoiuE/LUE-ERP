@@ -70,8 +70,13 @@ class WarehouseGoodsAcceptanceTest {
         for(String p:List.of("master.skus.view","master.mappings.view","master.data.manage"))db.update("INSERT INTO permissions(code,name,type) VALUES (?,?,'API')",p,p);
         db.update("INSERT INTO role_permissions(role_id,permission_id) SELECT 1,id FROM permissions");
         db.update("INSERT INTO skus(id,internal_sku,product_name,purchase_price) VALUES (1,'LEGACY','Legacy SKU',12.3456)");
+        // V19 intentionally clears retired SKU inventory. Seed the preservation fixture
+        // on the deployed V24 baseline to test V25 and all later migrations.
+        Flyway.configure().dataSource(ds).target("24").cleanDisabled(true).load().migrate();
         db.update("INSERT INTO inventory_stocks(sku_id,warehouse_id,available_qty,locked_qty,pending_inbound_qty,pending_outbound_qty,abnormal_qty) VALUES (1,1,-3.5000,2.0000,7.0000,1.0000,0.5000)");
         db.update("INSERT INTO sku_profit_daily(profit_date,sku_id,order_mode,sales_qty,purchase_cost,gross_profit) VALUES ('2026-10-01',1,'JIT',4,49.3824,9.1234)");
+        db.update("INSERT INTO shops(id,shop_name,shop_identifier) VALUES (1,'First','A'),(2,'Second','B')");
+        db.update("INSERT INTO shop_sku_mappings(shop_id,platform_sku,sku_id,status) VALUES (1,'Old Code',1,'INACTIVE'),(2,'oldcode',1,'ACTIVE')");
         legacySnapshot=snapshot();
         Flyway flyway=Flyway.configure().dataSource(ds).cleanDisabled(true).load();
         flyway.migrate(); flyway.validate();
@@ -91,6 +96,42 @@ class WarehouseGoodsAcceptanceTest {
     @AfterAll void close() {
         try {if(legacySnapshot!=null)assertEquals(legacySnapshot,snapshot(),"Goods/composition APIs must not write V1 inventory, purchasing, fulfillment or profit");}
         finally {if(context!=null)context.close();}
+    }
+
+    @Test void categoryNumbersAreAtomicAndRetriesReturnTheSameGoods() throws Exception {
+        var category=Map.<String,Object>of("name","Test series","code","qz");
+        assertThrows(AccessDeniedException.class,()->controller.category(category,denied,request));
+        long id=((Number)controller.category(category,admin,request).data().get("id")).longValue();
+        var body=Map.<String,Object>of("categoryId",id,"requestKey",UUID.randomUUID().toString(),"goodsName","test","unit","roll");
+        var pool=Executors.newFixedThreadPool(3);
+        try {
+            Callable<Map<String,Object>> issue=()->controller.createGoods(body,admin,request).data();
+            var other=new HashMap<>(body);
+            other.put("requestKey",UUID.randomUUID().toString());
+            var calls=pool.invokeAll(List.of(issue,issue,()->controller.createGoods(other,admin,request).data()));
+            assertEquals(calls.get(0).get().get("id"),calls.get(1).get().get("id"));
+            assertEquals(Set.of("QZ-0001","QZ-0002"),Set.of(calls.get(0).get().get("goodsCode"),calls.get(2).get().get("goodsCode")));
+            long goods=((Number)calls.get(0).get().get("id")).longValue();
+            assertThrows(IllegalArgumentException.class,()->controller.updateGoods(goods,goodsBody("renamed"),admin,request));
+            other.put("requestKey",UUID.randomUUID().toString());
+            other.put("unit","");
+            assertThrows(IllegalArgumentException.class,()->controller.createGoods(other,admin,request));
+            assertEquals(3L,db.queryForObject("SELECT next_number FROM goods_categories WHERE id=?",Long.class,id));
+            other.put("unit","roll");
+            db.update("UPDATE goods_categories SET next_number=10000 WHERE id=?",id);
+            assertEquals("QZ-10000",controller.createGoods(other,admin,request).data().get("goodsCode"));
+        } finally { pool.shutdownNow(); }
+    }
+
+    @Test void platformCodesStayReservedAcrossShopsAndIgnoreCaseAndWhitespace(){
+        var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
+        assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM platform_sku_registry WHERE normalized='OLDCODE'",Integer.class));
+        assertThrows(IllegalArgumentException.class,()->tx.executeWithoutResult(status->
+            com.lue.erp.mapping.PlatformSkuRegistry.reserve(db,2L,"OLD CODE")));
+        tx.executeWithoutResult(status->com.lue.erp.mapping.PlatformSkuRegistry.reserve(db,1L,"A-TZ-0001-1Roll"));
+        assertThrows(IllegalArgumentException.class,()->tx.executeWithoutResult(status->
+            com.lue.erp.mapping.PlatformSkuRegistry.reserve(db,2L," a-tz-0001-1 ROLL ")));
+        tx.executeWithoutResult(status->com.lue.erp.mapping.PlatformSkuRegistry.reserve(db,2L,"B-TZ-0001-1Roll"));
     }
 
     @Test void multipleSkusShareGoodsAndOneSkuExpandsSeveralGoods() {
