@@ -55,7 +55,8 @@ type Cell={code:string;address:string;level:number;slot:number;state:string}
 type Result={cells:Cell[];added:number;next:number;remaining:number}
 const props=defineProps<{warehouseId?:number}>()
 const emit=defineEmits<{changed:[]}>()
-import {zones} from '../utils/zones'
+import {zones as allZones} from '../utils/zones'
+const zones=Object.fromEntries(Object.entries(allZones).filter(([key])=>key!=='BH'))
 const form=reactive({area:'RC',shelf:'TZ-A',category:'TZ',start:1,end:50,widths:[10,10,10,10,10],topDown:false,rightFirst:false,capacity:undefined as number|undefined})
 const count=ref(5),uniform=ref(10),busy=ref(false),open=ref(false),full=ref(false)
 const result=ref<Result>(),selected=ref<Cell[]>([])

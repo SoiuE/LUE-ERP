@@ -50,6 +50,10 @@ final class LocationRules {
             SELECT id FROM warehouse_goods_location_balances WHERE location_id=? AND warehouse_goods_id<>?
             AND (available_qty<>0 OR pending_putaway_qty<>0 OR locked_qty<>0 OR abnormal_qty<>0) FOR UPDATE
             """,location,goods).isEmpty())throw new IllegalArgumentException("该位置已有其他货品，不能混放");
+        if(!db.queryForList("""
+            SELECT z.location_id FROM bh_slots z LEFT JOIN bh_cards c ON c.live_location=z.location_id
+            AND c.state='ACTIVE' AND c.goods_id=? WHERE z.location_id=? AND c.id IS NULL FOR UPDATE
+            """,goods,location).isEmpty())throw new IllegalArgumentException("空备货箱请从待上架分箱开箱，已开箱只能存放原货品");
         boolean primary="RC".equals(rows.get(0));
         if(primary&&!db.queryForList("""
             SELECT id FROM warehouse_goods_location_assignments WHERE warehouse_id=? AND warehouse_goods_id=?

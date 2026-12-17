@@ -230,6 +230,52 @@ class WarehouseGoodsAcceptanceTest {
             assertEquals(118,areas.stream().mapToInt(x->((Number)((Map<?,?>)x).get("physicalQty")).intValue()).sum());
             assertEquals(100,areas.stream().mapToInt(x->((Number)((Map<?,?>)x).get("pickQty")).intValue()).sum());
             proc.closeSplit(((Number)((Map<?,?>)tasks.get(2)).get("id")).longValue(),"cancel",Map.of(),admin);
+            var bh=new WarehouseLocationsController.BhPlan(1,"TZ","TZ-A",List.of(
+                    new WarehouseLocationsController.Segment(1,25,3),
+                    new WarehouseLocationsController.Segment(26,50,2)),BigDecimal.valueOf(6));
+            assertEquals(5,((List<?>)racks.bhPlan(bh,false,admin,request).data().get("addresses")).size());
+            assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM bh_slots",Integer.class));
+            racks.bhPlan(bh,true,admin,request);
+            assertThrows(IllegalArgumentException.class,()->racks.bhPlan(new WarehouseLocationsController.BhPlan(
+                1,"TZ","TZ-B",bh.levels(),bh.capacity()),false,admin,request));
+            assertEquals(2,((BigDecimal)racks.placement(1,good,BigDecimal.valueOf(20),admin).data().get("remaining")).intValue());
+            var next=new HashMap<>(payload);
+            next.put("idempotencyKey","bh31");
+            var picks=(List<?>)proc.split(next,admin).data().get("items");
+            assertEquals(3,picks.size());
+            db.update("UPDATE warehouse_goods_location_balances SET pending_putaway_qty=20 WHERE location_id=? AND warehouse_goods_id=?",from,good);
+            var overflow=new HashMap<>(payload);
+            overflow.put("idempotencyKey","bhExtra");
+            overflow.put("overflowAddress","BH-TZ-A-02-01");
+            assertThrows(IllegalArgumentException.class,()->proc.split(overflow,admin));
+            overflow.put("reason","原层已满");
+            var extra=(List<?>)proc.split(overflow,admin).data().get("items");
+            assertEquals(4,extra.size());
+            var extraLine=(Map<?,?>)extra.get(3);
+            assertEquals("原层已满",extraLine.get("reason"));
+            proc.closeSplit(((Number)extraLine.get("id")).longValue(),"cancel",Map.of(),admin);
+            db.update("UPDATE warehouse_goods_location_balances SET pending_putaway_qty=18 WHERE location_id=? AND warehouse_goods_id=?",from,good);
+            for(var pick:picks){
+                var item=(Map<?,?>)pick;
+                assertTrue(item.get("code").toString().startsWith("BH-TZ-A-01-"));
+                proc.closeSplit(((Number)item.get("id")).longValue(),"confirm",Map.of("scan",item.get("code")),admin);
+            }
+            assertEquals(List.of("BH-TZ-0017","BH-TZ-0017-02","BH-TZ-0017-03"),db.queryForList(
+                "SELECT l.scan_code FROM bh_slots z JOIN warehouse_locations l ON l.id=z.location_id WHERE z.level_no=1 ORDER BY slot_no",String.class));
+            long card=db.queryForObject("SELECT id FROM bh_cards WHERE sequence_no=2",Long.class);
+            assertThrows(IllegalArgumentException.class,()->racks.release(card,admin,request));
+            db.update("UPDATE warehouse_goods_location_balances SET available_qty=0 WHERE location_id=(SELECT location_id FROM bh_cards WHERE id=?)",card);
+            racks.release(card,admin,request);
+            assertEquals("BH-TZ-A-01-02",db.queryForObject("SELECT scan_code FROM warehouse_locations WHERE location_name='BH-TZ-A-01-02'",String.class));
+            assertTrue(proc.flows(1L,good,admin).data().toString().contains("locationCode=BH-TZ-0017-02"));
+            assertTrue(racks.boxes(1,admin).data().toString().contains("BH-TZ-0017-03"));
+            db.update("UPDATE warehouse_goods_location_balances SET pending_putaway_qty=6 WHERE location_id=? AND warehouse_goods_id=?",from,good);
+            next.put("idempotencyKey","bh32");
+            var again=(Map<?,?>)((List<?>)proc.split(next,admin).data().get("items")).get(0);
+            assertEquals("BH-TZ-A-01-02",again.get("code"));
+            assertEquals("BH-TZ-0017-04",db.queryForObject("SELECT box_code FROM bh_cards WHERE state='RESERVED'",String.class));
+            proc.closeSplit(((Number)again.get("id")).longValue(),"cancel",Map.of(),admin);
+            assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM bh_cards WHERE state='RESERVED'",Integer.class));
             com.lue.erp.warehouse.BinCapacity.requireRoom(db,1,ids.get(2),BigDecimal.ONE);
             assertThrows(IllegalArgumentException.class,()->com.lue.erp.warehouse.BinCapacity.requireRoom(db,1,ids.get(0),BigDecimal.valueOf(13)));
             assertThrows(IllegalArgumentException.class,()->racks.capacity(new WarehouseLocationsController.CapacityBatch(1,ids,BigDecimal.TEN,false),admin,request));

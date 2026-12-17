@@ -74,20 +74,31 @@ public class WarehouseLocationsController {
             JOIN warehouse_location_nodes a ON a.id=s.parent_id
             JOIN warehouse_goods g ON g.id=?
             LEFT JOIN goods_code_issues i ON i.goods_id=g.id
+            LEFT JOIN bh_slots z ON z.location_id=l.id
+            LEFT JOIN bh_cards k ON k.live_location=l.id
             WHERE l.warehouse_id=? AND l.status='ACTIVE' AND l.capacity_qty IS NOT NULL
             AND ((a.node_code='RC' AND l.location_type='PRIMARY_PICK'
                  AND l.location_code=COALESCE(i.display_code,g.goods_code)
                  AND NOT EXISTS(SELECT 1 FROM warehouse_goods_location_assignments t
                    WHERE t.warehouse_id=l.warehouse_id AND t.warehouse_goods_id=g.id
                    AND t.is_primary_pick=TRUE AND t.status='ACTIVE' AND t.location_id<>l.id))
-              OR (a.node_code='BH' AND l.location_type='STORAGE'))
+              OR (a.node_code='BH' AND l.location_type='STORAGE' AND (
+                 (z.location_id IS NULL AND (NOT EXISTS(SELECT 1 FROM bh_slots q WHERE q.warehouse_id=l.warehouse_id)
+                    OR EXISTS(SELECT 1 FROM warehouse_goods_location_assignments x WHERE x.location_id=l.id AND x.warehouse_goods_id=g.id AND x.status='ACTIVE')))
+                 OR (k.state='ACTIVE' AND k.goods_id=g.id AND k.override_reason IS NULL)
+                 OR (z.location_id IS NOT NULL AND k.id IS NULL
+                    AND COALESCE(i.display_code,g.goods_code) REGEXP CONCAT('^',z.category,'-[0-9]{4,9}$')
+                    AND CAST(SUBSTRING_INDEX(COALESCE(i.display_code,g.goods_code),'-',-1) AS UNSIGNED) BETWEEN z.first_no AND z.last_no))))
             AND NOT EXISTS(SELECT 1 FROM warehouse_goods_location_assignments t
               WHERE t.location_id=l.id AND t.status='ACTIVE' AND t.warehouse_goods_id<>g.id)
             AND NOT EXISTS(SELECT 1 FROM warehouse_goods_location_balances b WHERE b.location_id=l.id
               AND (b.abnormal_qty<>0 OR b.available_qty<0 OR (b.warehouse_goods_id<>g.id
               AND (b.available_qty<>0 OR b.locked_qty<>0 OR b.pending_putaway_qty<>0))))
             AND NOT EXISTS(SELECT 1 FROM warehouse_location_task_claims c WHERE c.location_id=l.id AND c.status='OPEN')
-            ORDER BY priorityNo,l.location_code
+            ORDER BY priorityNo,COALESCE((SELECT MIN(ABS(o.slot_no-z.slot_no))
+                FROM bh_slots o JOIN bh_cards b ON b.live_location=o.location_id
+                WHERE o.warehouse_id=z.warehouse_id AND o.shelf_code=z.shelf_code AND o.level_no=z.level_no
+                AND b.goods_id=g.id AND b.state='ACTIVE'),1000),z.slot_no,l.location_code
             """,goodsId,warehouseId);
         var remaining=quantity;
         List<Map<String,Object>> lines=new ArrayList<>();
@@ -101,6 +112,117 @@ public class WarehouseLocationsController {
             if(remaining.signum()==0)break;
         }
         return Map.of("lines",lines,"remaining",remaining);
+    }
+
+    public record Segment(int first,int last,int slots){}
+    public record BhPlan(long warehouseId,String category,String shelf,List<Segment> levels,java.math.BigDecimal capacity){}
+
+    @PostMapping("/bh-plan") @Transactional
+    public ApiResponse<Map<String,Object>> bhPlan(@RequestBody BhPlan plan,@RequestParam boolean save,
+            @AuthenticationPrincipal AuthUser user,HttpServletRequest req){
+        manage(user);
+        long wh=plan.warehouseId();
+        if(save)db.queryForList("SELECT id FROM warehouses WHERE id=? FOR UPDATE",wh);
+        warehouse(wh,true);
+        String category=code(plan.category(),16,"品类"),shelf=code(plan.shelf(),32,"货架");
+        if(!category.matches("[A-Z][A-Z0-9]*")||!shelf.matches("[A-Z0-9]+(-[A-Z0-9]+)*")
+            ||db.queryForList("SELECT id FROM goods_categories WHERE code=? AND enabled=TRUE",category).isEmpty())
+            throw new IllegalArgumentException("请填写已启用品类和货架编码，例如 TZ、TZ-A");
+        if(plan.levels()==null||plan.levels().isEmpty()||plan.levels().size()>100||plan.capacity()==null)
+            throw new IllegalArgumentException("请设置 1 至 100 层和单箱容量");
+        BinCapacity.validate(plan.capacity());
+        Map<String,Long> ids=new HashMap<>();
+        for(var n:db.queryForList("SELECT id,parent_key,node_code,node_name FROM warehouse_location_nodes WHERE warehouse_id=?"+(save?" FOR UPDATE":""),wh)){
+            String key=n.get("parent_key")+"/"+n.get("node_code").toString().toUpperCase(Locale.ROOT);
+            if(key.equals("0/BH")&&!ZONES.get("BH").equals(n.get("node_name")))throw new IllegalArgumentException("请先核查旧 BH 区域");
+            ids.put(key,((Number)n.get("id")).longValue());
+        }
+        if(ids.containsKey(ids.get("0/BH")+"/"+shelf))throw new IllegalArgumentException("同仓备货架已存在，请使用新架号");
+        var ranges=new ArrayList<Segment>();
+        for(var row:db.queryForList("SELECT DISTINCT first_no,last_no FROM bh_slots WHERE warehouse_id=? AND category=?",wh,category))
+            ranges.add(new Segment((int)row.get("first_no"),(int)row.get("last_no"),0));
+        Set<String> taken=new HashSet<>(db.queryForList("""
+            SELECT location_code FROM warehouse_locations WHERE warehouse_id=?
+            UNION SELECT scan_code FROM warehouse_locations WHERE warehouse_id=? AND scan_code IS NOT NULL
+            UNION SELECT issued_code FROM bh_cards WHERE warehouse_id=? AND issued_code IS NOT NULL
+            """,String.class,wh,wh,wh));
+        List<String> addresses=new ArrayList<>();
+        int level=0;
+        for(var row:plan.levels()){
+            level++;
+            if(row==null||row.first()<1||row.first()>row.last()||row.last()>999999999||row.slots()<1||row.slots()>500
+                    ||addresses.size()+row.slots()>1000)throw new IllegalArgumentException("第 "+level+" 层范围或格数无效，每层最多 500 格，每批最多 1000 格");
+            if(ranges.stream().anyMatch(r->r.first()<=row.last()&&row.first()<=r.last()))
+                throw new IllegalArgumentException("第 "+level+" 层与已有号段重叠");
+            ranges.add(row);
+            for(int slot=1;slot<=row.slots();slot++){
+                String address="BH-"+shelf+"-"+pad(level)+"-"+pad(slot);
+                if(taken.contains(address)||address.matches("BH-[A-Z][A-Z0-9]*-[0-9]{4,9}-[0-9]+"))
+                    throw new IllegalArgumentException("地址冲突或与箱码格式重复："+address);
+                addresses.add(address);
+            }
+        }
+        if(save){
+            long area=rackNode(ids,wh,null,"AREA","BH",ZONES.get("BH"),user,req);
+            long rack=rackNode(ids,wh,area,"SHELF",shelf,shelf+" 货架",user,req);
+            int index=0;
+            level=0;
+            for(var row:plan.levels()){
+                level++;
+                long node=rackNode(ids,wh,rack,"LEVEL",pad(level),"第 "+level+" 层",user,req);
+                for(int slot=1;slot<=row.slots();slot++){
+                    String address=addresses.get(index++);
+                    db.update("""
+                        INSERT INTO warehouse_locations(warehouse_id,level_id,location_code,slot_code,location_name,scan_code,location_type,created_by,capacity_qty)
+                        VALUES(?,?,?,?,?,?,'STORAGE',?,?)
+                        """,wh,node,address,pad(slot),address,address,user.id(),plan.capacity());
+                    db.update("""
+                        INSERT INTO bh_slots(location_id,warehouse_id,address,category,shelf_code,level_no,slot_no,first_no,last_no)
+                        VALUES(?,?,?,?,?,?,?,?,?)
+                        """,lastId(),wh,address,category,shelf,level,slot,row.first(),row.last());
+                }
+            }
+            audit(user,req,"location.bh.create","warehouse",wh,plan);
+        }
+        return ApiResponse.ok(Map.of("addresses",addresses));
+    }
+
+    @GetMapping("/bh-boxes")
+    public ApiResponse<Map<String,Object>> boxes(@RequestParam long warehouseId,@AuthenticationPrincipal AuthUser user){
+        view(user);warehouse(warehouseId,false);
+        return ApiResponse.ok(Map.of("items",db.queryForList("""
+            SELECT z.address,z.category,z.shelf_code shelf,z.level_no tier,z.first_no lowNo,z.last_no highNo,
+                   l.status,l.capacity_qty capacity,c.id cardId,c.display_code product,c.sequence_no seq,c.box_code label,c.state,c.override_reason reason
+            FROM bh_slots z JOIN warehouse_locations l ON l.id=z.location_id
+            LEFT JOIN bh_cards c ON c.live_location=z.location_id
+            WHERE z.warehouse_id=? ORDER BY z.shelf_code,z.level_no,z.slot_no
+            """,warehouseId)));
+    }
+
+    @PostMapping("/bh-cards/{id}/release") @Transactional
+    public ApiResponse<Map<String,Object>> release(@PathVariable long id,@AuthenticationPrincipal AuthUser user,HttpServletRequest req){
+        manage(user);stockView(user);
+        var cards=db.queryForList("""
+            SELECT c.location_id,c.warehouse_id,c.goods_id,c.box_code,z.address FROM bh_cards c
+            JOIN bh_slots z ON z.location_id=c.location_id JOIN warehouse_locations l ON l.id=z.location_id
+            WHERE c.id=? AND c.state='ACTIVE' AND c.box_code=l.location_code AND c.box_code=l.scan_code FOR UPDATE
+            """,id);
+        if(cards.isEmpty())throw new IllegalArgumentException("箱签已变化，请刷新");
+        var card=cards.get(0);
+        long loc=(long)card.get("location_id");
+        warehouse((long)card.get("warehouse_id"),true);
+        if(!db.queryForList("SELECT id FROM warehouse_location_task_claims WHERE location_id=? AND status='OPEN' FOR UPDATE",loc).isEmpty())
+            throw new IllegalArgumentException("箱内仍有未完成任务");
+        if(!db.queryForList("""
+            SELECT id FROM warehouse_goods_location_balances WHERE location_id=?
+            AND (available_qty<>0 OR locked_qty<>0 OR pending_putaway_qty<>0 OR abnormal_qty<>0) FOR UPDATE
+            """,loc).isEmpty()||!db.queryForList("SELECT material_id FROM package_location_balances WHERE location_id=? AND available_qty<>0 FOR UPDATE",loc).isEmpty())
+            throw new IllegalArgumentException("请先清空箱内库存并核对锁定量");
+        db.update("UPDATE warehouse_goods_location_assignments SET status='INACTIVE' WHERE location_id=? AND warehouse_goods_id=? AND status='ACTIVE'",loc,card.get("goods_id"));
+        db.update("UPDATE warehouse_locations SET location_code=?,scan_code=? WHERE id=?",card.get("address"),card.get("address"),loc);
+        db.update("UPDATE bh_cards SET state='RELEASED',closed_at=NOW(6) WHERE id=?",id);
+        audit(user,req,"location.bh.release","bh_card",id,card);
+        return ApiResponse.ok(Map.of("released",true));
     }
 
     public record RackPlan(long warehouseId,String area,String shelf,String category,long start,long end,
@@ -153,6 +275,8 @@ public class WarehouseLocationsController {
             occupied.add(Objects.toString(row.get("scan_code"),"").toUpperCase(Locale.ROOT));
             positions.put(row.get("level_id")+"/"+row.get("slot_code"),row);
         }
+        if("BH".equals(area)&&!db.queryForList("SELECT location_id FROM bh_slots WHERE warehouse_id=? LIMIT 1",wid).isEmpty())
+            throw new IllegalArgumentException("请使用备货箱分段建架");
         List<Cell> cells=new ArrayList<>();
         long serial=plan.start();
         int added=0;
@@ -243,6 +367,8 @@ public class WarehouseLocationsController {
         manage(user); Map<String,Object> before=db.queryForMap("SELECT id,warehouse_id warehouseId,parent_id parentId,node_kind nodeKind,node_code nodeCode,node_name nodeName FROM warehouse_location_nodes WHERE id=? FOR UPDATE",id);
         String code=code(body.get("nodeCode"),40,"层级编码"), name=required(body.get("nodeName"),120,"层级名称");
         if("AREA".equals(before.get("nodeKind"))&&!code.equals(before.get("nodeCode")))throw new IllegalArgumentException("区域编码决定库存用途，禁止直接更名，请按迁移清单处理");
+        if(!db.queryForList("SELECT z.location_id FROM bh_slots z JOIN warehouse_locations l ON l.id=z.location_id JOIN warehouse_location_nodes v ON v.id=l.level_id WHERE v.id=? OR v.parent_id=? LIMIT 1 FOR UPDATE",id,id).isEmpty())
+            throw new IllegalArgumentException("已建备货架和层不可改名");
         db.update("UPDATE warehouse_location_nodes SET node_code=?,node_name=? WHERE id=?",code,name,id);
         audit(user,req,"location.node.update","warehouse_location_node",id,Map.of("before",before,"after",body));
         return ApiResponse.ok(Map.of("updated",true));
@@ -272,6 +398,7 @@ public class WarehouseLocationsController {
         manage(user); long warehouseId=number(body.get("warehouseId"),"仓库"),levelId=number(body.get("levelId"),"层");warehouse(warehouseId,true);level(warehouseId,levelId);
         String locationCode=code(body.get("locationCode"),80,"库位编码"),slotCode=code(body.get("slotCode"),40,"位编码");
         String type=LocationRules.derive(db,levelId,body.get("locationType"));
+        ReserveBoxes.checkCodes(db,warehouseId,levelId,locationCode,scanCode(body,locationCode,null));
         db.update("INSERT INTO warehouse_locations(warehouse_id,level_id,location_code,slot_code,location_name,scan_code,location_type,note,created_by) VALUES (?,?,?,?,?,?,?,?,?)",warehouseId,levelId,locationCode,slotCode,optional(body.get("locationName"),120,"库位名称"),scanCode(body,locationCode,null),type,optional(body.get("note"),1000,"备注"),user.id());
         long id=lastId();audit(user,req,"location.create","warehouse_location",id,body);return ApiResponse.ok(Map.of("id",id));
     }
@@ -281,6 +408,9 @@ public class WarehouseLocationsController {
         manage(user);Map<String,Object> before=lockedLocation(id);BinCapacity.requireUnreserved(db,id);long warehouseId=((Number)before.get("warehouseId")).longValue();
         long levelId=number(body.get("levelId"),"层");level(warehouseId,levelId);
         String type=LocationRules.derive(db,levelId,body.get("locationType"));
+        ReserveBoxes.unmanaged(db,id);
+        String newCode=code(body.get("locationCode"),80,"库位编码");
+        ReserveBoxes.checkCodes(db,warehouseId,levelId,newCode,scanCode(body,newCode,before));
         String slotCode=code(body.get("slotCode"),40,"位编码");
         if(levelId!=((Number)before.get("levelId")).longValue() || !slotCode.equals(before.get("slotCode"))
                 || !type.equals(before.get("locationType")) || !code(body.get("locationCode"),80,"库位编码").equals(before.get("locationCode"))){
@@ -342,6 +472,7 @@ public class WarehouseLocationsController {
     public ApiResponse<Map<String,Object>> unassign(@PathVariable long id,@AuthenticationPrincipal AuthUser user,HttpServletRequest req) {
         manage(user);Map<String,Object> before=db.queryForMap("SELECT id,warehouse_id warehouseId,warehouse_goods_id warehouseGoodsId,location_id locationId,status,is_primary_pick isPrimaryPick FROM warehouse_goods_location_assignments WHERE id=? FOR UPDATE",id);
         long locationId=((Number)before.get("locationId")).longValue(),goodsId=((Number)before.get("warehouseGoodsId")).longValue();
+        ReserveBoxes.unmanaged(db,locationId);
         BinCapacity.requireUnreserved(db,locationId);
         Long occupied=db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_balances WHERE warehouse_goods_id=? AND location_id=? AND (available_qty<>0 OR locked_qty<>0 OR pending_putaway_qty<>0 OR abnormal_qty<>0)",Long.class,goodsId,locationId);
         if(occupied!=null&&occupied>0)throw new IllegalArgumentException("该货品在此库位仍有数量，请先通过业务单据移库或调整，再解绑");

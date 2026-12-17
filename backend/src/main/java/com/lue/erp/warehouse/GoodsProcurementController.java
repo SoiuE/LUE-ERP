@@ -57,6 +57,8 @@ public class GoodsProcurementController {
             FROM warehouse_location_policy l JOIN warehouses w ON w.id=l.warehouse_id
             WHERE l.warehouse_id=? AND w.status='ACTIVE' AND l.status='ACTIVE'
               AND l.bin_use IN ('PENDING','GOODS')
+              AND (NOT EXISTS(SELECT 1 FROM bh_slots z WHERE z.location_id=l.id)
+                   OR EXISTS(SELECT 1 FROM bh_cards k WHERE k.live_location=l.id AND k.state='ACTIVE'))
             ORDER BY l.location_code
             """,warehouseId);
         return ApiResponse.ok(Map.of("items",locations));
@@ -77,6 +79,8 @@ public class GoodsProcurementController {
             FROM warehouse_location_policy l JOIN warehouses w ON w.id=l.warehouse_id
             WHERE l.warehouse_id=? AND w.status='ACTIVE' AND l.status='ACTIVE'
               AND l.bin_use='GOODS'
+              AND (NOT EXISTS(SELECT 1 FROM bh_slots z WHERE z.location_id=l.id)
+                   OR EXISTS(SELECT 1 FROM bh_cards k WHERE k.live_location=l.id AND k.state='ACTIVE'))
               AND (
                 EXISTS(SELECT 1 FROM warehouse_goods_location_assignments a WHERE a.warehouse_id=l.warehouse_id AND a.location_id=l.id AND a.warehouse_goods_id=? AND a.status='ACTIVE')
                 OR (
@@ -188,9 +192,10 @@ public class GoodsProcurementController {
             @RequestParam long sourceLocationId,@AuthenticationPrincipal AuthUser user){
         require(user,"warehouse.goods.putaway");
         return ApiResponse.ok(Map.of("items",db.queryForList("""
-            SELECT c.id,c.planned_qty quantity,l.location_code code,l.location_name address
+            SELECT c.id,c.planned_qty quantity,l.location_code code,l.location_name address,k.box_code futureCode,k.override_reason reason
             FROM putaway_plans p JOIN warehouse_location_task_claims c ON c.source_id=p.id
             JOIN warehouse_location_policy l ON l.id=c.location_id
+            LEFT JOIN bh_cards k ON k.claim_id=c.id
             WHERE p.warehouse_id=? AND p.goods_id=? AND p.from_id=? AND c.task_type='SPLIT'
             AND c.status='OPEN' ORDER BY c.id
             """,warehouseId,goodsId,sourceLocationId)));
@@ -214,7 +219,26 @@ public class GoodsProcurementController {
         if(pending.signum()<=0)throw new IllegalArgumentException("没有可分配的待上架数量，请刷新");
         var suggestion=WarehouseLocationsController.suggest(db,wh,goods,pending);
         var lines=(List<Map<String,Object>>)suggestion.get("lines");
-        if(lines.isEmpty())throw new IllegalArgumentException("没有可用容量，请设置库位容量或手工上架");
+        String reason=null;
+        if(body.containsKey("overflowAddress")){
+            reason=Objects.toString(body.get("reason"),"").trim();
+            if(reason.isBlank()||reason.length()>300)throw new IllegalArgumentException("请填写 1 至 300 字的改位原因");
+            if(!lines.isEmpty())throw new IllegalArgumentException("请先自动分配本段可用容量");
+            var targets=db.queryForList("""
+                SELECT z.location_id,l.capacity_qty FROM bh_slots z
+                JOIN warehouse_locations l ON l.id=z.location_id
+                JOIN warehouse_goods g ON g.id=? LEFT JOIN goods_code_issues i ON i.goods_id=g.id
+                WHERE z.warehouse_id=? AND z.address=? AND l.status='ACTIVE' AND l.capacity_qty IS NOT NULL
+                AND COALESCE(i.display_code,g.goods_code) REGEXP CONCAT('^',z.category,'-[0-9]{4,9}$')
+                AND CAST(SUBSTRING_INDEX(COALESCE(i.display_code,g.goods_code),'-',-1) AS UNSIGNED) NOT BETWEEN z.first_no AND z.last_no
+                AND NOT EXISTS(SELECT 1 FROM bh_cards b WHERE b.live_location=z.location_id)
+                FOR UPDATE
+                """,goods,wh,Objects.toString(body.get("overflowAddress"),"").trim());
+            if(targets.isEmpty())throw new IllegalArgumentException("请指定本仓同品类其他号段、有容量的空格固定地址");
+            var target=targets.get(0);
+            lines=List.of(Map.of("locationId",target.get("location_id"),"quantity",pending.min(dec(target.get("capacity_qty")))));
+        }
+        if(lines.isEmpty())throw new IllegalArgumentException("没有可用容量，请补充本段容量或指定同品类溢出箱");
         db.update("INSERT INTO putaway_plans(request_key,warehouse_id,goods_id,from_id,created_by) VALUES(?,?,?,?,?)",key(body),wh,goods,from,user.id());
         long plan=lastId();
         for(var line:lines){
@@ -226,6 +250,7 @@ public class GoodsProcurementController {
                 INSERT INTO warehouse_location_task_claims(warehouse_id,location_id,task_type,source_type,source_id,planned_qty)
                 VALUES(?,?,'SPLIT','PUTAWAY_PLAN',?,?)
                 """,wh,to,plan,quantity);
+            ReserveBoxes.reserve(db,wh,goods,to,lastId(),reason);
         }
         return splitList(wh,goods,from,user);
     }
@@ -277,6 +302,7 @@ public class GoodsProcurementController {
             if(!expected.equals(Objects.toString(body.get("scan"),"").trim()))throw new IllegalArgumentException("请扫描目标库位的扫码编码");
         }
         db.update("UPDATE warehouse_location_task_claims SET status=?,closed_by=?,closed_at=NOW() WHERE id=?",status,user.id(),lineId);
+        ReserveBoxes.finish(db,lineId,confirm);
         if(confirm){
             long wh=id(line,"warehouse_id"),goods=id(line,"goods_id"),to=id(line,"location_id"),from=id(line,"from_id");
             lockGood(goods);
@@ -341,7 +367,7 @@ public class GoodsProcurementController {
     @GetMapping("/flows")
     public ApiResponse<Map<String,Object>> flows(@RequestParam(required=false) Long warehouseId,@RequestParam(required=false) Long goodsId,@AuthenticationPrincipal AuthUser user) {
         view(user);String where=" WHERE 1=1";List<Object> args=new ArrayList<>();if(warehouseId!=null){where+=" AND f.warehouse_id=?";args.add(warehouseId);}if(goodsId!=null){where+=" AND f.warehouse_goods_id=?";args.add(goodsId);}
-        return ApiResponse.ok(Map.of("items",db.queryForList("SELECT f.id,f.document_id documentId,d.document_type documentType,f.flow_type flowType,f.warehouse_id warehouseId,f.warehouse_goods_id goodsId,g.goods_code goodsCode,f.location_id locationId,l.location_code locationCode,f.available_delta availableDelta,f.pending_putaway_delta pendingPutawayDelta,f.available_before availableBefore,f.available_after availableAfter,f.pending_before pendingBefore,f.pending_after pendingAfter,f.unit_cost_snapshot unitCostSnapshot,f.cost_amount_snapshot costAmountSnapshot,f.operator_id operatorId,f.created_at createdAt FROM warehouse_goods_stock_flows f JOIN warehouse_goods_stock_documents d ON d.id=f.document_id JOIN warehouse_goods g ON g.id=f.warehouse_goods_id JOIN warehouse_location_policy l ON l.id=f.location_id"+where+" ORDER BY f.id DESC LIMIT 500",args.toArray())));
+        return ApiResponse.ok(Map.of("items",db.queryForList("SELECT f.id,f.document_id documentId,d.document_type documentType,f.flow_type flowType,f.warehouse_id warehouseId,f.warehouse_goods_id goodsId,g.goods_code goodsCode,f.location_id locationId,COALESCE(bc.box_code,l.location_code) locationCode,bc.id cardId,bc.display_code displayCode,l.location_name address,f.available_delta availableDelta,f.pending_putaway_delta pendingPutawayDelta,f.available_before availableBefore,f.available_after availableAfter,f.pending_before pendingBefore,f.pending_after pendingAfter,f.unit_cost_snapshot unitCostSnapshot,f.cost_amount_snapshot costAmountSnapshot,f.operator_id operatorId,f.created_at createdAt FROM warehouse_goods_stock_flows f JOIN warehouse_goods_stock_documents d ON d.id=f.document_id JOIN warehouse_goods g ON g.id=f.warehouse_goods_id JOIN warehouse_location_policy l ON l.id=f.location_id LEFT JOIN bh_cards bc ON bc.location_id=f.location_id AND bc.goods_id=f.warehouse_goods_id AND f.created_at>=bc.active_at AND (bc.closed_at IS NULL OR f.created_at<bc.closed_at)"+where+" ORDER BY f.id DESC LIMIT 500",args.toArray())));
     }
 
     private void change(long doc,long warehouse,long goods,long location,String type,BigDecimal availableDelta,BigDecimal pendingDelta,BigDecimal unit,BigDecimal value,long operator) {

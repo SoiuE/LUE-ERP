@@ -10,7 +10,7 @@
     </div>
     <el-tabs v-model="tab" @tab-change="refresh">
       <el-tab-pane label="库位档案" name="locations" v-if="canViewLocations">
-        <div class="master-toolbar"><el-input v-model="locationQuery" clearable placeholder="搜索仓库、区域、货架、层、位或编码" style="max-width:320px" @keyup.enter="loadLocations"/><el-button @click="loadLocations">筛选</el-button><CapacityPlanner v-if="canViewStock" :manage="canManage" :warehouse-id="warehouseId" :locations="allLocations" :goods="goods" @changed="refresh"/><RackPlanner v-if="canManage" :warehouse-id="warehouseId" @changed="refresh"/><el-button v-if="canManage" @click="openNode">新增区域 / 货架 / 层</el-button><el-button v-if="canManage" type="primary" @click="openLocation()">新增库位</el-button></div>
+        <div class="master-toolbar"><el-input v-model="locationQuery" clearable placeholder="搜索仓库、区域、货架、层、位或编码" style="max-width:320px" @keyup.enter="loadLocations"/><el-button @click="loadLocations">筛选</el-button><CapacityPlanner v-if="canViewStock" :manage="canManage" :warehouse-id="warehouseId" :locations="allLocations" :goods="goods" @changed="refresh"/><ReserveShelf :manage="canManage && canViewStock" :warehouse-id="warehouseId" @changed="refresh"/><RackPlanner v-if="canManage" :warehouse-id="warehouseId" @changed="refresh"/><el-button v-if="canManage" @click="openNode">新增区域 / 货架 / 层</el-button><el-button v-if="canManage" type="primary" @click="openLocation()">新增库位</el-button></div>
         <el-alert v-if="reviewCount" :closable="false" type="warning" style="margin-bottom:10px">
           当前列表有 {{reviewCount}} 个旧库位的区域或类型待核查，已暂停正常拣货。
           <el-button link type="primary" @click="onlyReview=!onlyReview">{{onlyReview?'显示全部':'只看待核查'}}</el-button>
@@ -96,6 +96,7 @@
 import {zones,zoneUsage} from '../utils/zones'
 import SplitPutaway from '../components/SplitPutaway.vue'
 import CapacityPlanner from '../components/CapacityPlanner.vue'
+import ReserveShelf from '../components/ReserveShelf.vue'
 import RackPlanner from '../components/RackPlanner.vue'
 import WarehouseDetail from '../components/WarehouseDetail.vue'
 const inspector=ref<InstanceType<typeof WarehouseDetail>>()
