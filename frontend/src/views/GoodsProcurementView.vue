@@ -22,6 +22,12 @@
       <el-table ref="receiptTable" :data="detail?.items||[]" row-key="id" :expand-row-keys="receiptExpandedRows" @selection-change="receiptSelected=$event" style="margin-top:12px">
         <el-table-column type="selection" width="48" :selectable="canSelectReceiptLine"/>
         <el-table-column type="expand" width="48"><template #default="{row}"><div class="receipt-line-fields" v-if="canSelectReceiptLine(row)"><label>实到总数（含错发）<el-input-number v-model="row.receiveQty" :min="0.0001" :precision="4" controls-position="right"/></label><label>实际单价（元）<el-input-number v-model="row.actualUnitPrice" :min="0" :precision="4" controls-position="right"/></label><label v-if="normalQty(row)>0">良品库位<LocationSelect v-model="row.locationId" :locations="availableReceiptLocations(row)" placeholder="请选择库位" style="width:100%" receipt/><small v-if="!availableReceiptLocations(row).length">没有符合条件的库位，请在仓库中配置绑定或空闲库位。</small></label><template v-if="canQuality">
+          <label v-if="batches(row).length">关联错发补货（可选）
+            <el-select v-model="row.wrongDeliveryId" clearable placeholder="普通收货" @change="setBatch(row)">
+              <el-option v-for="b in batches(row)" :key="b.id" :value="b.id" :label="b.batch+' · 余 '+Number(b.outstanding)+' · '+b.tracking"/>
+            </el-select>
+          </label>
+          <label v-if="row.wrongDeliveryId">补发物流单号<el-input v-model.trim="row.replacementTracking" maxlength="100"/></label>
           <label>其中残次（计入采购）<el-input-number v-model="row.defects" :min="0" :precision="4" controls-position="right" @change="recommend(row,'CC')"/></label>
           <label>其中错发（不计采购）<el-input-number v-model="row.wrong" :min="0" :precision="4" controls-position="right" @change="recommend(row,'TG')"/></label>
           <label v-if="row.defects>0">残次隔离箱
@@ -65,7 +71,13 @@ const statusText=(value?:string)=>({DRAFT:'待确认',CONFIRMED:'已确认待收
 const props=defineProps<{user?:AuthUser}>()
 const canPurchase=computed(()=>props.user?.permissions.includes('warehouse.goods.purchase')===true)
 const canQuality=computed(()=>props.user?.permissions.includes('warehouse.exceptions.process')===true)
-const qualityBins=ref<any[]>([])
+const qualityBins=ref<any[]>([]),returnedBatches=ref<any[]>([])
+function batches(row:any){return returnedBatches.value.filter(b=>b.itemId===row.id)}
+function setBatch(row:any){
+  const selected=batches(row).find(b=>b.id===row.wrongDeliveryId)
+  row.replacementTracking=''
+  if(selected)row.receiveQty=Math.min(Number(selected.outstanding),remainingReceiptQuantity(row))
+}
 const accepted=(r:any)=>Number((Number(r.receiveQty||0)-Number(r.wrong||0)).toFixed(4))
 const normalQty=(r:any)=>Number((accepted(r)-Number(r.defects||0)).toFixed(4))
 function suitable(row:any,zone:string){
@@ -111,13 +123,13 @@ function suggest(row:any){row.suggestedPrice=Number(lookups.goods.find((x:any)=>
 function error(e:unknown){return e instanceof Error?e.message:'操作失败'}
 async function openDetail(id:number){detail.value=undefined;try{detail.value=await api<any>(`${root}/purchases/${id}`);void goodsImages.load(detail.value.items.map((line:any)=>line.goodsId),true);detailVisible.value=true}catch(e){ElMessage.error(error(e))}}
 async function openConfirm(id:number){await openDetail(id);if(!detail.value)return;detail.value.items.forEach((x:any)=>{x.confirmInput=x.confirmedQty||x.orderedQty;x.reason='' });detailVisible.value=false;confirmVisible.value=true}
-async function openReceipt(id:number){if(!canReceive.value)return ElMessage.warning('当前账号没有采购收货权限');try{detail.value=await api<any>(`${root}/purchases/${id}`);void goodsImages.load(detail.value.items.map((line:any)=>line.goodsId),true);const lines=receivableItems.value;if(!lines.length)return ElMessage.info('该采购单没有待收货数量');lines.forEach((x:any)=>{x.receiveQty=remainingReceiptQuantity(x);x.actualUnitPrice=Number(x.suggestedPrice||0);x.overReceiptReason='';x.receiptNote='';x.locationId=null;x.defects=0;x.wrong=0;x.ccId=null;x.tgId=null;x.qualityReason=''});receipt.warehouseId=detail.value.warehouseId;await loadLocations('receipt');qualityBins.value=canQuality.value?(await api<any>(root+'/quality-bins?warehouseId='+receipt.warehouseId)).items:[];lines.forEach((row:any)=>{const options=availableReceiptLocations(row);const own=options.filter((loc:any)=>loc.locationType!=='PENDING_PUTAWAY'&&Number(loc.assignedGoodsId)===Number(row.goodsId));const pending=options.filter((loc:any)=>loc.locationType==='PENDING_PUTAWAY');if(own.length===1)row.locationId=own[0].id;else if(!own.length&&pending.length===1)row.locationId=pending[0].id});receiptExpandedRows.value=detail.value.items.map((x:any)=>Number(x.id));receiptSelected.value=[];receiptVisible.value=true;await nextTick();selectAllReceivable()}catch(e){ElMessage.error(error(e))}}
+async function openReceipt(id:number){if(!canReceive.value)return ElMessage.warning('当前账号没有采购收货权限');try{detail.value=await api<any>(`${root}/purchases/${id}`);void goodsImages.load(detail.value.items.map((line:any)=>line.goodsId),true);const lines=receivableItems.value;if(!lines.length)return ElMessage.info('该采购单没有待收货数量');lines.forEach((x:any)=>{x.receiveQty=remainingReceiptQuantity(x);x.actualUnitPrice=Number(x.suggestedPrice||0);x.overReceiptReason='';x.receiptNote='';x.locationId=null;x.defects=0;x.wrong=0;x.ccId=null;x.tgId=null;x.qualityReason=''});receipt.warehouseId=detail.value.warehouseId;await loadLocations('receipt');const quality=canQuality.value?await api<any>(root+'/quality-bins?warehouseId='+receipt.warehouseId):{};qualityBins.value=quality.items||[];returnedBatches.value=quality.returned||[];lines.forEach((row:any)=>{const options=availableReceiptLocations(row);const own=options.filter((loc:any)=>loc.locationType!=='PENDING_PUTAWAY'&&Number(loc.assignedGoodsId)===Number(row.goodsId));const pending=options.filter((loc:any)=>loc.locationType==='PENDING_PUTAWAY');if(own.length===1)row.locationId=own[0].id;else if(!own.length&&pending.length===1)row.locationId=pending[0].id});receiptExpandedRows.value=detail.value.items.map((x:any)=>Number(x.id));receiptSelected.value=[];receiptVisible.value=true;await nextTick();selectAllReceivable()}catch(e){ElMessage.error(error(e))}}
 function remainingReceiptQuantity(row:any){return Math.max(0,Math.round((Number(row.confirmedQty)-Number(row.receivedQty))*10000)/10000)}
 function canSelectReceiptLine(row:any){return Number(row.confirmedQty)>Number(row.receivedQty)}
 function availableReceiptLocations(row:any){const own=receiptLocations.value.filter((loc:any)=>loc.locationType!=='PENDING_PUTAWAY'&&Number(loc.assignmentCount)===1&&Number(loc.assignedGoodsId)===Number(row.goodsId));return receiptLocations.value.filter((loc:any)=>loc.locationType==='PENDING_PUTAWAY'||own.some((x:any)=>x.id===loc.id)||(!own.length&&Number(loc.assignmentCount)===0&&Number(loc.occupiedRows)===0&&Number(loc.openTasks)===0&&!receiptSelected.value.some((other:any)=>other.id!==row.id&&other.locationId===loc.id))).sort((a:any,b:any)=>Number(own.some((x:any)=>x.id===b.id))-Number(own.some((x:any)=>x.id===a.id)))}
 function receiptLocationLabel(loc:any){return `${locationLabel(loc)}（${loc.locationType==='PENDING_PUTAWAY'?'共用待上架位':loc.assignedGoodsId!=null?'本货品已绑定 · 收货并上架':'空闲库位 · 收货时绑定'}）`}
 function selectAllReceivable(){if(!receiptTable.value)return;receiptTable.value.clearSelection();receivableItems.value.forEach((row:any)=>receiptTable.value.toggleRowSelection(row,true))}
-async function receiveAll(){if(receivableItems.value.some((r:any)=>r.wrong||r.defects))return ElMessage.warning('含异常数量时请使用确认收货已选货品');selectAllReceivable();receivableItems.value.forEach((row:any)=>row.receiveQty=remainingReceiptQuantity(row));await nextTick();await receive(true)}
+async function receiveAll(){if(receivableItems.value.some((r:any)=>r.wrong||r.defects||r.wrongDeliveryId))return ElMessage.warning('含异常数量时请使用确认收货已选货品');selectAllReceivable();receivableItems.value.forEach((row:any)=>row.receiveQty=remainingReceiptQuantity(row));await nextTick();await receive(true)}
 async function createPurchase(){saving.value=true;try{const result=await api<any>(`${root}/purchases`,{method:'POST',body:JSON.stringify({...createForm,idempotencyKey:key('create',createForm)})});committed('create');ElMessage.success(`已创建 ${result.poNo}`);createVisible.value=false;await load()}catch(e){ElMessage.error(error(e))}finally{saving.value=false}}
 async function confirmPurchase(){saving.value=true;try{const items=detail.value.items.map((x:any)=>({itemId:x.id,confirmedQty:x.confirmInput,reason:x.reason}));await ElMessageBox.confirm(`${detail.value.poNo}\n${items.map((x:any)=>`${detail.value.items.find((line:any)=>line.id===x.itemId)?.goodsCode}：${x.confirmedQty}`).join('\n')}\n确认只更新采购确认数量，不增加库存。`,'确认采购数量');await api(`${root}/purchases/${detail.value.id}/confirm`,{method:'POST',body:JSON.stringify({idempotencyKey:key(`confirm-${detail.value.id}`,items),items})});committed(`confirm-${detail.value.id}`);ElMessage.success('已确认');confirmVisible.value=false;await load()}catch(e){if(e!=='cancel')ElMessage.error(error(e))}finally{saving.value=false}}
 async function receive(all=false){
@@ -126,6 +138,7 @@ async function receive(all=false){
   const lines=all?receivableItems.value:receiptSelected.value
   if(!lines.length)return ElMessage.warning('请勾选至少一条待收货明细')
   for(const line of lines){
+    if(line.wrongDeliveryId&&(!line.replacementTracking||line.wrong))return ElMessage.warning('请填写补发物流单号，再次错发请另行登记')
     if(normalQty(line)<0)return ElMessage.warning('残次与错发数量之和不能超过实到总数')
     if((line.defects||line.wrong)&&!line.qualityReason)return ElMessage.warning('请填写异常原因及错发实物描述')
     if(line.defects&&!suitable(line,'CC').some(b=>b.id===line.ccId))return ElMessage.warning('请选择容量充足的 CC 库位')
@@ -137,8 +150,8 @@ async function receive(all=false){
   }
   saving.value=true
   try{
-    const payload={warehouseId:receipt.warehouseId,receiveAll:all,items:lines.map((x:any)=>({itemId:x.id,locationId:x.locationId,quantity:x.receiveQty,defects:x.defects||0,wrong:x.wrong||0,ccId:x.ccId,tgId:x.tgId,qualityReason:x.qualityReason,actualUnitPrice:x.actualUnitPrice,overReceiptReason:x.overReceiptReason||'',note:x.receiptNote||''}))}
-    const summary=lines.map((x:any)=>{const loc=receiptLocations.value.find((l:any)=>l.id===x.locationId);return `${x.goodsCode} · 实到 ${x.receiveQty} · 良品 ${normalQty(x)} · 残次 ${x.defects||0} ${qualityBins.value.find(b=>b.id===x.ccId)?.code||""} · 错发 ${x.wrong||0} ${qualityBins.value.find(b=>b.id===x.tgId)?.code||""} · 单价 ¥${Number(x.actualUnitPrice).toFixed(4)}\n库位：${normalQty(x)>0&&loc?receiptLocationLabel(loc):'—'} · 金额 ¥${(accepted(x)*Number(x.actualUnitPrice)).toFixed(4)}`}).join('\n\n')
+    const payload={warehouseId:receipt.warehouseId,receiveAll:all,items:lines.map((x:any)=>({itemId:x.id,locationId:x.locationId,quantity:x.receiveQty,wrongDeliveryId:x.wrongDeliveryId||null,replacementTracking:x.replacementTracking||null,defects:x.defects||0,wrong:x.wrong||0,ccId:x.ccId,tgId:x.tgId,qualityReason:x.qualityReason,actualUnitPrice:x.actualUnitPrice,overReceiptReason:x.overReceiptReason||'',note:x.receiptNote||''}))}
+    const summary=lines.map((x:any)=>{const loc=receiptLocations.value.find((l:any)=>l.id===x.locationId);return `${x.goodsCode} ${x.wrongDeliveryId?'补发 '+x.replacementTracking:''} · 实到 ${x.receiveQty} · 良品 ${normalQty(x)} · 残次 ${x.defects||0} ${qualityBins.value.find(b=>b.id===x.ccId)?.code||""} · 错发 ${x.wrong||0} ${qualityBins.value.find(b=>b.id===x.tgId)?.code||""} · 单价 ¥${Number(x.actualUnitPrice).toFixed(4)}\n库位：${normalQty(x)>0&&loc?receiptLocationLabel(loc):'—'} · 金额 ¥${(accepted(x)*Number(x.actualUnitPrice)).toFixed(4)}`}).join('\n\n')
     await ElMessageBox.confirm(`采购单：${detail.value.poNo}\n供应商：${detail.value.supplierName}\n仓库：${detail.value.warehouseName}\n\n${summary}\n\n确认后一次提交所选明细及新增库位绑定。`,all?'全部按采购单确认收货':'确认勾选货品收货',{confirmButtonText:'确认收货',cancelButtonText:'返回核对'})
     const operation=`receive-${detail.value.id}`
     const result=await api<any>(`${root}/purchases/${detail.value.id}/receipts`,{method:'POST',body:JSON.stringify({...payload,idempotencyKey:key(operation,payload)})})

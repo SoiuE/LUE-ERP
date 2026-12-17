@@ -18,7 +18,7 @@ public class ExceptionController {
     public ExceptionController(JdbcTemplate db,AuthService auth){this.db=db;this.auth=auth;}
     private static final Map<String,List<String>> ROUTES=Map.of(
         "GOODS",List.of("TT","CC","TG"),"PENDING",List.of("CC","TG","TT"),
-        "RETURN",List.of("PT"),"PT",List.of("DS","CC","TT"),
+        "SWAP",List.of("DS","CC"),"RETURN",List.of("PT"),"PT",List.of("DS","CC","TT"),
         "CC",List.of("TG","DS","TT"),"TG",List.of("SEND","CC"),"TT",List.of("SCRAP"));
     private static final String SOURCES="""
         SELECT 'BIN' kind,b.id origin,l.bin_use stage,b.warehouse_goods_id goods,b.location_id loc,
@@ -28,6 +28,14 @@ public class ExceptionController {
         UNION ALL
         SELECT 'CASE',e.document_id,e.destination,d.warehouse_goods_id,d.target_location_id,e.target_code,e.remaining
         FROM exception_actions e JOIN warehouse_goods_stock_documents d ON d.id=e.document_id WHERE d.warehouse_id=?
+        UNION ALL
+        SELECT 'SWAP',d.id,'SWAP',d.warehouse_goods_id,NULL,CONCAT_WS(' / ',p.po_no,s.supplier_name,e.reference_no,e.tracking_no),
+               d.quantity-COALESCE((SELECT SUM(o.quantity) FROM exception_actions a
+                 JOIN warehouse_goods_stock_documents o ON o.id=a.document_id WHERE a.origin_kind='SWAP' AND a.origin_id=d.id),0)
+        FROM warehouse_goods_stock_documents d JOIN exception_actions e ON e.document_id=d.id
+        LEFT JOIN purchase_receipts r ON r.id=e.receipt_link LEFT JOIN purchase_orders p ON p.id=r.purchase_order_id
+        LEFT JOIN suppliers s ON s.id=p.supplier_id
+        WHERE d.warehouse_id=? AND e.destination='SEND' AND e.exchange_expected=TRUE
         UNION ALL
         SELECT 'ORDER',d.id,'RETURN',d.warehouse_goods_id,NULL,CONCAT(f.source_document_id,' / ',i.platform_sku),
                d.quantity-COALESCE((SELECT SUM(o.quantity) FROM exception_actions a
@@ -54,17 +62,22 @@ public class ExceptionController {
         long w=warehouseId;
         var history=db.queryForList("""
             SELECT e.document_id id,e.origin_kind kind,e.origin_id origin,e.destination zone,CONCAT_WS(' / ',p.po_no,e.source_code) sourceCode,
-            e.target_code targetCode,e.reference_no ref,e.remaining,d.quantity qty,d.reason,d.created_at createdAt,
+            e.target_code targetCode,e.reference_no ref,e.tracking_no tracking,e.exchange_expected exchangeExpected,
+            CASE WHEN e.exchange_expected THEN d.quantity-COALESCE((SELECT SUM(o.quantity) FROM exception_actions a
+                JOIN warehouse_goods_stock_documents o ON o.id=a.document_id WHERE a.origin_kind='SWAP' AND a.origin_id=d.id),0)
+                ELSE e.remaining END remaining,d.quantity qty,d.reason,d.created_at createdAt,
             g.goods_code product,d.operator_id operatorId
             FROM exception_actions e JOIN warehouse_goods_stock_documents d ON d.id=e.document_id
-            LEFT JOIN purchase_receipts r ON r.id=d.purchase_receipt_id LEFT JOIN purchase_orders p ON p.id=r.purchase_order_id
+            LEFT JOIN purchase_receipts r ON r.id=e.receipt_link LEFT JOIN purchase_orders p ON p.id=r.purchase_order_id
             JOIN warehouse_goods g ON g.id=d.warehouse_goods_id WHERE d.warehouse_id=? ORDER BY d.id DESC LIMIT 500
             """,w);
         var sources=db.queryForList("SELECT s.*,g.goods_code product,g.goods_name name FROM ("+SOURCES+
-            ") s JOIN warehouse_goods g ON g.id=s.goods WHERE s.qty>0 ORDER BY s.kind,s.origin DESC",w,w,w);
+            ") s JOIN warehouse_goods g ON g.id=s.goods WHERE s.qty>0 ORDER BY s.kind,s.origin DESC",w,w,w,w);
         var wrong=db.queryForList("""
             SELECT a.id,a.batch_no batch,p.po_no po,s.supplier_name supplier,g.goods_code product,
-                   a.location_code code,a.quantity qty,a.description,a.tracking_no tracking,a.returned_at returnedAt
+                   a.location_code code,a.quantity qty,a.description,a.tracking_no tracking,a.returned_at returnedAt,
+                   (SELECT GROUP_CONCAT(CONCAT(r.receipt_no,' × ',r.received_qty,' / ',l.tracking_no) ORDER BY r.id SEPARATOR '、')
+                    FROM wrong_delivery_replacements l JOIN purchase_receipts r ON r.id=l.receipt_id WHERE l.wrong_id=a.id) replacements
             FROM wrong_deliveries a JOIN purchase_order_items i ON i.id=a.order_item_id
             JOIN purchase_orders p ON p.id=i.purchase_order_id JOIN suppliers s ON s.id=p.supplier_id
             JOIN warehouse_goods g ON g.id=i.warehouse_goods_id WHERE a.warehouse_id=? ORDER BY a.tracking_no IS NULL DESC,a.id DESC
@@ -73,7 +86,12 @@ public class ExceptionController {
     }
 
     public record Action(long warehouseId,String kind,long origin,String destination,Long target,BigDecimal quantity,
-                         String ref,String reason,String requestKey,String scan){}
+                         String ref,String reason,String requestKey,String scan,String tracking,boolean exchange){
+        public Action(long warehouseId,String kind,long origin,String destination,Long target,BigDecimal quantity,
+                      String ref,String reason,String requestKey,String scan){
+            this(warehouseId,kind,origin,destination,target,quantity,ref,reason,requestKey,scan,null,false);
+        }
+    }
     private static void check(boolean valid,String message){if(!valid)throw new IllegalArgumentException(message);}
     private static BigDecimal decimal(Object value){return new BigDecimal(value.toString());}
     private static long id(Object value){return ((Number)value).longValue();}
@@ -84,9 +102,14 @@ public class ExceptionController {
         auth.requirePermission(user.id(),"warehouse.exceptions.process");
         long w=a.warehouseId();
         String zone=a.destination();
-        boolean external="ORDER".equals(a.kind()),exit="SEND".equals(zone)||"SCRAP".equals(zone);
+        boolean swap="SWAP".equals(a.kind()),send="SEND".equals(zone);
+        if(swap)auth.requirePermission(user.id(),"warehouse.goods.receive");
+        check(send||!a.exchange(),"仅退供寄出时可申请换货");
+        String tracking=send||swap?Objects.toString(a.tracking(),"").trim():null;
+        if(send||swap)check(!tracking.isEmpty()&&tracking.length()<=100,"请填写物流单号，最多 100 字");
+        boolean external=swap||"ORDER".equals(a.kind()),exit="SEND".equals(zone)||"SCRAP".equals(zone);
         if(exit)auth.requirePermission(user.id(),"warehouse.goods.outbound");
-        check(a.kind()!=null&&Set.of("BIN","ORDER","CASE").contains(a.kind())&&zone!=null&&a.quantity()!=null&&a.requestKey()!=null&&a.requestKey().matches("[a-zA-Z0-9-]{8,90}"),"请检查处理单参数");
+        check(a.kind()!=null&&Set.of("BIN","ORDER","CASE","SWAP").contains(a.kind())&&zone!=null&&a.quantity()!=null&&a.requestKey()!=null&&a.requestKey().matches("[a-zA-Z0-9-]{8,90}"),"请检查处理单参数");
         BigDecimal q=a.quantity();
         BinCapacity.validate(q);
         check(a.reason()!=null&&!a.reason().isBlank()&&a.reason().length()<=500&&a.ref()!=null&&!a.ref().isBlank()&&a.ref().length()<=120,
@@ -95,11 +118,11 @@ public class ExceptionController {
         var prior=db.queryForList("""
             SELECT d.id FROM exception_actions e JOIN warehouse_goods_stock_documents d ON d.id=e.document_id
             WHERE e.request_key=? AND d.warehouse_id=? AND d.operator_id=? AND e.origin_kind=? AND e.origin_id=?
-            AND e.destination=? AND d.target_location_id<=>? AND d.quantity=? AND e.reference_no=? AND d.reason=?
-            """,a.requestKey(),w,user.id(),a.kind(),a.origin(),zone,a.target(),q,a.ref(),a.reason());
+            AND e.destination=? AND d.target_location_id<=>? AND d.quantity=? AND e.reference_no=? AND d.reason=? AND e.tracking_no<=>? AND e.exchange_expected=?
+            """,a.requestKey(),w,user.id(),a.kind(),a.origin(),zone,a.target(),q,a.ref(),a.reason(),tracking,a.exchange());
         if(!prior.isEmpty())return ApiResponse.ok(prior.get(0));
         check(db.queryForList("SELECT document_id FROM exception_actions WHERE request_key=?",a.requestKey()).isEmpty(),"请求内容已变化，请刷新");
-        var rows=db.queryForList("SELECT * FROM ("+SOURCES+") s WHERE kind=? AND origin=?",w,w,w,a.kind(),a.origin());
+        var rows=db.queryForList("SELECT * FROM ("+SOURCES+") s WHERE kind=? AND origin=?",w,w,w,w,a.kind(),a.origin());
         check(rows.size()==1,"来源已失效");
         var src=rows.get(0);
         String stage=src.get("stage").toString();
@@ -136,7 +159,7 @@ public class ExceptionController {
             if(external){
                 var original=db.queryForMap("SELECT quantity,unit_cost_snapshot,cost_amount_snapshot FROM warehouse_goods_stock_documents WHERE id=?",a.origin());
                 unit=decimal(original.get("unit_cost_snapshot"));
-                BigDecimal returned=db.queryForObject("SELECT COALESCE(SUM(d.cost_amount_snapshot),0) FROM exception_actions e JOIN warehouse_goods_stock_documents d ON d.id=e.document_id WHERE e.origin_kind='ORDER' AND e.origin_id=?",BigDecimal.class,a.origin());
+                BigDecimal returned=db.queryForObject("SELECT COALESCE(SUM(d.cost_amount_snapshot),0) FROM exception_actions e JOIN warehouse_goods_stock_documents d ON d.id=e.document_id WHERE e.origin_kind=? AND e.origin_id=?",BigDecimal.class,a.kind(),a.origin());
                 BigDecimal left=decimal(original.get("cost_amount_snapshot")).subtract(returned);
                 amount=q.compareTo(decimal(src.get("qty")))==0?left:unit.multiply(q).setScale(4,RoundingMode.HALF_UP).min(left);
             }else{
@@ -158,6 +181,11 @@ public class ExceptionController {
             INSERT INTO exception_actions(document_id,request_key,origin_kind,origin_id,destination,source_code,target_code,reference_no,remaining)
             VALUES(?,?,?,?,?,?,?,?,?)
             """,doc,a.requestKey(),a.kind(),a.origin(),zone,source,target,a.ref(),exit||"DS".equals(zone)?BigDecimal.ZERO:q);
+        Long link=null;
+        if(swap||"CASE".equals(a.kind()))
+            link=db.queryForObject("SELECT receipt_link FROM exception_actions WHERE document_id=?",Long.class,a.origin());
+        if(send||swap||link!=null)
+            db.update("UPDATE exception_actions SET tracking_no=?,exchange_expected=?,receipt_link=? WHERE document_id=?",tracking,a.exchange(),link,doc);
         if(from!=null)flow(doc,w,goods,from,stage,q.negate(),unit,amount.negate(),user.id());
         if(to!=null)flow(doc,w,goods,to,zone,q,unit,amount,user.id());
         return ApiResponse.ok(Map.of("id",doc));

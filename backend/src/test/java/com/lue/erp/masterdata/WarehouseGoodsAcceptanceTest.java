@@ -244,7 +244,7 @@ class WarehouseGoodsAcceptanceTest {
             var transfer=new com.lue.erp.warehouse.ExceptionController.Action(1,"CASE",caseId,"TG",tg,BigDecimal.ONE,"R1","return","transfer01",null);
             long returnId=((Number)exceptions.process(transfer,admin).data().get("id")).longValue();
             assertEquals(9,db.queryForObject("SELECT remaining FROM exception_actions WHERE document_id=?",Integer.class,caseId));
-            exceptions.process(new com.lue.erp.warehouse.ExceptionController.Action(1,"CASE",returnId,"SEND",null,BigDecimal.ONE,"R1/SF","sent","send0001",null),admin);
+            exceptions.process(new com.lue.erp.warehouse.ExceptionController.Action(1,"CASE",returnId,"SEND",null,BigDecimal.ONE,"R1/SF","sent","send0001",null,"SF1",false),admin);
             assertEquals(117,db.queryForObject("SELECT quantity FROM warehouse_goods_costs WHERE warehouse_goods_id=?",Integer.class,good));
             exceptions.process(new com.lue.erp.warehouse.ExceptionController.Action(1,"CASE",caseId,"DS",from,BigDecimal.valueOf(9),"R1","pass","pass0001",null),admin);
             db.update("UPDATE warehouse_goods_location_balances SET pending_putaway_qty=pending_putaway_qty+1 WHERE location_id=? AND warehouse_goods_id=?",from,good);
@@ -345,6 +345,22 @@ class WarehouseGoodsAcceptanceTest {
             proc.returnWrong(custody,Map.of("tracking","SF33"),admin);
             proc.returnWrong(custody,Map.of("tracking","SF33"),admin);
             assertTrue(exceptions.list(1,admin).data().toString().contains("SF33"));
+            Map<String,Object> refill=Map.of("itemId",item,"quantity",2,"locationId",from,"wrongDeliveryId",custody,"replacementTracking","NEW33","actualUnitPrice",2);
+            var completed=proc.receive(po,Map.of("warehouseId",1,"idempotencyKey","replacement34","items",List.of(refill)),admin);
+            assertEquals("RECEIVED",completed.data().get("status"));
+            assertTrue(exceptions.list(1,admin).data().toString().contains("NEW33"));
+            long defect=db.queryForObject("SELECT document_id FROM exception_actions WHERE receipt_link IS NOT NULL AND destination='CC' ORDER BY document_id DESC LIMIT 1",Long.class);
+            long staged=((Number)exceptions.process(new com.lue.erp.warehouse.ExceptionController.Action(1,"CASE",defect,"TG",tg,BigDecimal.valueOf(4),"TG34","return","stage034",null),admin).data().get("id")).longValue();
+            assertThrows(IllegalArgumentException.class,()->exceptions.process(new com.lue.erp.warehouse.ExceptionController.Action(1,"CASE",staged,"SEND",null,BigDecimal.valueOf(4),"TG34","return","invalid34",null),admin));
+            long shipped=((Number)exceptions.process(new com.lue.erp.warehouse.ExceptionController.Action(1,"CASE",staged,"SEND",null,BigDecimal.valueOf(4),"TG34","return","return034",null,"OUT34",true),admin).data().get("id")).longValue();
+            var pass=new com.lue.erp.warehouse.ExceptionController.Action(1,"SWAP",shipped,"DS",from,BigDecimal.ONE,"IN34","pass","pass0034",null,"SF34",false);
+            exceptions.process(pass,admin);
+            exceptions.process(pass,admin);
+            assertTrue(exceptions.list(1,admin).data().toString().contains("OUT34"));
+            assertThrows(IllegalArgumentException.class,()->exceptions.process(new com.lue.erp.warehouse.ExceptionController.Action(1,"SWAP",shipped,"CC",cc,BigDecimal.valueOf(4),"IN34","bad","extra034",null,"SF34",false),admin));
+            exceptions.process(new com.lue.erp.warehouse.ExceptionController.Action(1,"SWAP",shipped,"CC",cc,BigDecimal.valueOf(3),"IN34","bad","returncc34",null,"SF34",false),admin);
+            assertEquals(100,db.queryForObject("SELECT received_qty FROM purchase_order_items WHERE id=?",Integer.class,item));
+            assertEquals(200,db.queryForObject("SELECT total_cost FROM warehouse_goods_costs WHERE warehouse_goods_id=?",Integer.class,article));
             assertTrue(proc.qualityBins(1,admin).data().toString().contains("TG-BIN-0012"));
         });
     }

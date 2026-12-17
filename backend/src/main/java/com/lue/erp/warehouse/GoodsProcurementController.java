@@ -172,7 +172,15 @@ public class GoodsProcurementController {
     @GetMapping("/quality-bins")
     public ApiResponse<Map<String,Object>> qualityBins(@RequestParam long warehouseId,@AuthenticationPrincipal AuthUser user){
         require(user,"warehouse.goods.receive");require(user,"warehouse.exceptions.process");
-        return ApiResponse.ok(Map.of("items",db.queryForList("""
+        var returned=db.queryForList("""
+            SELECT a.id,a.order_item_id itemId,a.batch_no batch,a.tracking_no tracking,
+                   a.quantity-COALESCE(SUM(r.received_qty),0) outstanding
+            FROM wrong_deliveries a LEFT JOIN wrong_delivery_replacements l ON l.wrong_id=a.id
+            LEFT JOIN purchase_receipts r ON r.id=l.receipt_id
+            WHERE a.warehouse_id=? AND a.returned_at IS NOT NULL
+            GROUP BY a.id,a.order_item_id,a.batch_no,a.tracking_no,a.quantity HAVING outstanding>0 ORDER BY a.id
+            """,warehouseId);
+        return ApiResponse.ok(Map.of("returned",returned,"items",db.queryForList("""
             SELECT l.id,l.location_code code,l.zone_code zone,l.capacity_qty-COALESCE(SUM(b.abnormal_qty),0) room,
             MAX(IF(b.abnormal_qty>0,b.warehouse_goods_id,NULL)) occupied
             FROM warehouse_location_policy l LEFT JOIN warehouse_goods_location_balances b ON b.location_id=l.id
@@ -191,6 +199,7 @@ public class GoodsProcurementController {
             INSERT INTO exception_actions(document_id,request_key,origin_kind,origin_id,destination,source_code,target_code,reference_no,remaining)
             SELECT ?,UUID(),'RECEIPT',?,'CC',?,location_code,?,? FROM warehouse_locations WHERE id=?
             """,doc,receiptId,no,no,qty,loc);
+        db.update("UPDATE exception_actions SET receipt_link=? WHERE document_id=?",receiptId,doc);
         db.update("""
             INSERT INTO warehouse_goods_location_balances(warehouse_id,warehouse_goods_id,location_id,position_status,abnormal_qty)
             VALUES(?,?,?,'LOCATED',?) ON DUPLICATE KEY UPDATE abnormal_qty=abnormal_qty+?
@@ -236,6 +245,25 @@ public class GoodsProcurementController {
         Map<String,Object> item=item(orderId,itemId);long goods=((Number)item.get("goodsId")).longValue();Long purchaseWarehouse=db.queryForObject("SELECT warehouse_id FROM purchase_orders WHERE id=?",Long.class,orderId);if(purchaseWarehouse==null||purchaseWarehouse!=warehouse)throw new IllegalArgumentException("收货仓库必须与采购单仓库一致");
         if(dec(item.get("receivedQty")).add(amount).compareTo(dec(item.get("confirmedQty")))>0&&blank(line.get("overReceiptReason")))throw new IllegalArgumentException("超过确认量的收货必须填写原因");
         String note=String.valueOf(line.getOrDefault("note",""));if(note.length()>1000)throw new IllegalArgumentException("收货备注最多 1000 字");
+        Long replacement=null;
+        String tracking=Objects.toString(line.get("replacementTracking"),"").trim();
+        if(line.get("wrongDeliveryId")!=null){
+            require(user,"warehouse.exceptions.process");
+            replacement=id(line,"wrongDeliveryId");
+            if(tracking.isBlank()||tracking.length()>100||wrong.signum()>0)
+                throw new IllegalArgumentException("请填写补发物流单号，再次错发请另外登记");
+            var batches=db.queryForList("""
+                SELECT quantity FROM wrong_deliveries WHERE id=? AND warehouse_id=? AND order_item_id=?
+                  AND returned_at IS NOT NULL FOR UPDATE
+                """,BigDecimal.class,replacement,warehouse,itemId);
+            var prior=db.queryForList("""
+                SELECT r.received_qty FROM wrong_delivery_replacements l JOIN purchase_receipts r ON r.id=l.receipt_id
+                WHERE l.wrong_id=? FOR UPDATE
+                """,BigDecimal.class,replacement);
+            if(batches.isEmpty()||prior.stream().reduce(amount,BigDecimal::add).compareTo(batches.get(0))>0
+                    ||dec(item.get("receivedQty")).add(amount).compareTo(dec(item.get("confirmedQty")))>0)
+                throw new IllegalArgumentException("补发数量超过该批或采购明细待收量，或批次不属于该明细");
+        }
         String no=nextCode("PURCHASE_RECEIPT","PR");
         if(wrong.signum()>0){
             if(Boolean.TRUE.equals(common.get("receiveAll")))throw new IllegalArgumentException("错发请使用勾选收货");
@@ -258,6 +286,7 @@ public class GoodsProcurementController {
         if(beforeQty.signum()<0){coveredNegative=amount.min(beforeQty.negate());BigDecimal targetTotal=afterQty.signum()>0?afterQty.multiply(price).setScale(4,RoundingMode.HALF_UP):afterQty.multiply(beforeAverage).setScale(4,RoundingMode.HALF_UP);variance=afterTotal.subtract(targetTotal);afterTotal=targetTotal;}
         BigDecimal afterAverage=afterQty.signum()==0?beforeAverage:afterTotal.divide(afterQty,6,RoundingMode.HALF_UP);
         db.update("INSERT INTO purchase_receipts(receipt_no,purchase_order_id,purchase_order_item_id,warehouse_goods_id,warehouse_id,received_qty,actual_unit_price,over_receipt_reason,receipt_note,received_by) VALUES (?,?,?,?,?,?,?,?,?,?)",no,orderId,itemId,goods,warehouse,amount,price,line.get("overReceiptReason"),note,user.id());long receiptId=lastId();
+        if(replacement!=null)db.update("INSERT INTO wrong_delivery_replacements(receipt_id,wrong_id,tracking_no) VALUES(?,?,?)",receiptId,replacement,tracking);
         if(coveredNegative.signum()>0)db.update("INSERT INTO warehouse_goods_negative_cost_variances(purchase_receipt_id,warehouse_id,warehouse_goods_id,covered_negative_qty,variance_amount) VALUES (?,?,?,?,?)",receiptId,warehouse,goods,coveredNegative,variance);
         db.update("INSERT INTO warehouse_goods_cost_layers(warehouse_id,warehouse_goods_id,purchase_receipt_id,quantity,actual_unit_price,amount,average_before,average_after) VALUES (?,?,?,?,?,?,?,?)",warehouse,goods,receiptId,amount,price,incoming,beforeAverage,afterAverage);
         db.update("UPDATE warehouse_goods_costs SET quantity=?,total_cost=?,average_unit_cost=? WHERE warehouse_id=? AND warehouse_goods_id=?",afterQty,afterTotal,afterAverage,warehouse,goods);
