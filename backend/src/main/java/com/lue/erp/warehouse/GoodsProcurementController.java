@@ -146,31 +146,130 @@ public class GoodsProcurementController {
         Set<Long> seen=new HashSet<>();List<Map<String,Object>> received=new ArrayList<>();List<String> receiptNos=new ArrayList<>();
         for(Map<String,Object> line:lines){long itemId=id(line,"itemId");if(!seen.add(itemId))throw new IllegalArgumentException("同一采购明细不能重复提交");Map<String,Object> result=receiveLine(id,itemId,body,line,user);received.add(result);receiptNos.add(String.valueOf(result.get("receiptNo")));}
         Integer remaining=db.queryForObject("SELECT COUNT(*) FROM purchase_order_items WHERE purchase_order_id=? AND received_qty<confirmed_qty",Integer.class,id);
-        String next=remaining!=null&&remaining==0?"RECEIVED":"PARTIALLY_RECEIVED";db.update("UPDATE purchase_orders SET status=? WHERE id=?",next,id);
+        boolean counted=received.stream().anyMatch(row->dec(row.get("quantity")).signum()>0);
+        String next=!counted?status:remaining!=null&&remaining==0?"RECEIVED":"PARTIALLY_RECEIVED";
+        db.update("UPDATE purchase_orders SET status=? WHERE id=?",next,id);
         Map<String,Object> result=Map.of("receiptNos",receiptNos,"items",received,"status",next);
         receivingAudit(user,"purchase.receipt.confirm","purchase_order",id,Map.of("request",request,"result",result));
         finish("RECEIVE",request,id,result);return ApiResponse.ok(result);
     }
 
+    private long qualityBin(long wh,long goods,String zone,long loc,BigDecimal amount){
+        BinCapacity.requireRoom(db,wh,loc,amount);
+        var rows=db.queryForList("""
+            SELECT id FROM warehouse_location_policy WHERE warehouse_id=? AND id=? AND zone_code=?
+            AND status='ACTIVE' AND bin_use='EXCEPTION' AND capacity_qty IS NOT NULL FOR UPDATE
+            """,wh,loc,zone);
+        if(rows.isEmpty()||!db.queryForList("SELECT id FROM warehouse_location_task_claims WHERE location_id=? AND status='OPEN' FOR UPDATE",loc).isEmpty()
+            ||!db.queryForList("""
+                SELECT id FROM warehouse_goods_location_balances WHERE location_id=? AND
+                (available_qty<>0 OR locked_qty<>0 OR pending_putaway_qty<>0 OR (abnormal_qty<>0 AND warehouse_goods_id<>?)) FOR UPDATE
+                """,loc,goods).isEmpty())
+            throw new IllegalArgumentException(zone+" 库位不符、已有其他货品或未设置容量，请刷新");
+        return loc;
+    }
+
+    @GetMapping("/quality-bins")
+    public ApiResponse<Map<String,Object>> qualityBins(@RequestParam long warehouseId,@AuthenticationPrincipal AuthUser user){
+        require(user,"warehouse.goods.receive");require(user,"warehouse.exceptions.process");
+        return ApiResponse.ok(Map.of("items",db.queryForList("""
+            SELECT l.id,l.location_code code,l.zone_code zone,l.capacity_qty-COALESCE(SUM(b.abnormal_qty),0) room,
+            MAX(IF(b.abnormal_qty>0,b.warehouse_goods_id,NULL)) occupied
+            FROM warehouse_location_policy l LEFT JOIN warehouse_goods_location_balances b ON b.location_id=l.id
+            WHERE l.warehouse_id=? AND l.status='ACTIVE' AND l.zone_code IN ('CC','TG') AND l.bin_use='EXCEPTION'
+            AND l.capacity_qty IS NOT NULL AND NOT EXISTS(SELECT 1 FROM warehouse_location_task_claims c WHERE c.location_id=l.id AND c.status='OPEN')
+            GROUP BY l.id,l.location_code,l.zone_code,l.capacity_qty ORDER BY l.location_code
+            """,warehouseId)));
+    }
+
+    private void defectReceipt(long wh,long goods,long loc,BigDecimal qty,BigDecimal price,BigDecimal value,
+                               long receiptId,String no,String reason,AuthUser user){
+        qualityBin(wh,goods,"CC",loc,qty);
+        long doc=document("RECEIPT",wh,goods,receiptId,null,loc,qty,price,value,user.id());
+        db.update("UPDATE warehouse_goods_stock_documents SET reason=? WHERE id=?",reason,doc);
+        db.update("""
+            INSERT INTO exception_actions(document_id,request_key,origin_kind,origin_id,destination,source_code,target_code,reference_no,remaining)
+            SELECT ?,UUID(),'RECEIPT',?,'CC',?,location_code,?,? FROM warehouse_locations WHERE id=?
+            """,doc,receiptId,no,no,qty,loc);
+        db.update("""
+            INSERT INTO warehouse_goods_location_balances(warehouse_id,warehouse_goods_id,location_id,position_status,abnormal_qty)
+            VALUES(?,?,?,'LOCATED',?) ON DUPLICATE KEY UPDATE abnormal_qty=abnormal_qty+?
+            """,wh,goods,loc,qty,qty);
+        db.update("""
+            INSERT INTO warehouse_goods_stock_flows(document_id,warehouse_id,warehouse_goods_id,location_id,flow_type,
+            abnormal_delta,available_before,available_after,pending_before,pending_after,unit_cost_snapshot,cost_amount_snapshot,operator_id)
+            VALUES(?,?,?,?,'EXCEPTION_IN',?,0,0,0,0,?,?,?)
+            """,doc,wh,goods,loc,qty,price,value,user.id());
+    }
+
+    @PostMapping("/wrong-deliveries/{id}/return") @Transactional
+    public ApiResponse<Map<String,Object>> returnWrong(@PathVariable long id,@RequestBody Map<String,Object> body,@AuthenticationPrincipal AuthUser user){
+        require(user,"warehouse.exceptions.process");require(user,"warehouse.goods.outbound");require(user,"warehouse.location_stock.view");
+        String tracking=Objects.toString(body.get("tracking"),"").trim();
+        if(tracking.isEmpty()||tracking.length()>100)throw new IllegalArgumentException("请填写物流单号，最多 100 字");
+        var rows=db.queryForList("SELECT tracking_no FROM wrong_deliveries WHERE id=? FOR UPDATE",String.class,id);
+        if(rows.isEmpty())throw new IllegalArgumentException("错发记录不存在");
+        if(rows.get(0)==null){
+            if(db.update("""
+                UPDATE warehouse_location_task_claims SET status='DONE',closed_at=NOW(),closed_by=?
+                WHERE task_type='WRONG' AND source_type='WRONG_DELIVERY' AND source_id=? AND status='OPEN'
+                """,user.id(),id)!=1)throw new IllegalArgumentException("库位占用记录异常");
+            db.update("UPDATE wrong_deliveries SET tracking_no=?,returned_by=?,returned_at=NOW() WHERE id=?",tracking,user.id(),id);
+        }else if(!tracking.equals(rows.get(0)))throw new IllegalArgumentException("该批已寄出，请刷新核实物流单号");
+        return ApiResponse.ok(Map.of("id",id));
+    }
+
     private Map<String,Object> receiveLine(long orderId,long itemId,Map<String,Object> common,Map<String,Object> line,AuthUser user) {
-        long warehouse=line.containsKey("warehouseId")?id(line,"warehouseId"):id(common,"warehouseId"),location=id(line,"locationId");BigDecimal amount=qty(line,"quantity",true),price=qty(line,"actualUnitPrice",false);
+        long warehouse=line.containsKey("warehouseId")?id(line,"warehouseId"):id(common,"warehouseId");
+        BigDecimal physical=qty(line,"quantity",true),price=qty(line,"actualUnitPrice",false);
+        BigDecimal bad=line.containsKey("defects")?qty(line,"defects",false):ZERO;
+        BigDecimal wrong=line.containsKey("wrong")?qty(line,"wrong",false):ZERO;
+        BigDecimal amount=physical.subtract(wrong),good=amount.subtract(bad);
+        if(good.signum()<0)throw new IllegalArgumentException("残次和错发合计不可超过实到件数");
+        String reason=Objects.toString(line.get("qualityReason"),"").trim();
+        if(bad.signum()>0||wrong.signum()>0){
+            require(user,"warehouse.exceptions.process");
+            exists("SELECT COUNT(*) FROM warehouses WHERE id=? AND status='ACTIVE'",warehouse,"收货仓库已停用");
+            if(reason.isEmpty()||reason.length()>500)throw new IllegalArgumentException("请填写异常原因及错发实物描述，最多 500 字");
+        }
+        long location=good.signum()>0?id(line,"locationId"):0;
         Map<String,Object> item=item(orderId,itemId);long goods=((Number)item.get("goodsId")).longValue();Long purchaseWarehouse=db.queryForObject("SELECT warehouse_id FROM purchase_orders WHERE id=?",Long.class,orderId);if(purchaseWarehouse==null||purchaseWarehouse!=warehouse)throw new IllegalArgumentException("收货仓库必须与采购单仓库一致");
         if(dec(item.get("receivedQty")).add(amount).compareTo(dec(item.get("confirmedQty")))>0&&blank(line.get("overReceiptReason")))throw new IllegalArgumentException("超过确认量的收货必须填写原因");
         String note=String.valueOf(line.getOrDefault("note",""));if(note.length()>1000)throw new IllegalArgumentException("收货备注最多 1000 字");
-        boolean pendingPutaway=checkReceiptLocation(warehouse,location,goods,user,orderId,itemId);lockCost(warehouse,goods);
+        String no=nextCode("PURCHASE_RECEIPT","PR");
+        if(wrong.signum()>0){
+            if(Boolean.TRUE.equals(common.get("receiveAll")))throw new IllegalArgumentException("错发请使用勾选收货");
+            long tg=qualityBin(warehouse,-1,"TG",id(line,"tgId"),wrong);
+            db.update("""
+                INSERT INTO wrong_deliveries(batch_no,order_item_id,warehouse_id,location_id,location_code,quantity,description,received_by)
+                SELECT ?,?,?,id,location_code,?,?,? FROM warehouse_locations WHERE id=?
+                """,no,itemId,warehouse,wrong,reason,user.id(),tg);
+            db.update("""
+                INSERT INTO warehouse_location_task_claims(warehouse_id,location_id,task_type,source_type,source_id,planned_qty)
+                VALUES(?,?,'WRONG','WRONG_DELIVERY',?,?)
+                """,warehouse,tg,lastId(),wrong);
+            if(amount.signum()==0)return Map.of("itemId",itemId,"receiptNo",no,"quantity",ZERO,"wrong",wrong);
+        }
+        boolean pendingPutaway=good.signum()>0&&checkReceiptLocation(warehouse,location,goods,user,orderId,itemId);
+        lockCost(warehouse,goods);
         Map<String,Object> cost=cost(warehouse,goods);BigDecimal beforeQty=dec(cost.get("quantity")),beforeTotal=dec(cost.get("total_cost"));
         BigDecimal incoming=amount.multiply(price).setScale(4,RoundingMode.HALF_UP),afterQty=beforeQty.add(amount),afterTotal=beforeTotal.add(incoming),beforeAverage=dec(cost.get("average_unit_cost"));
         BigDecimal coveredNegative=BigDecimal.ZERO,variance=BigDecimal.ZERO;
         if(beforeQty.signum()<0){coveredNegative=amount.min(beforeQty.negate());BigDecimal targetTotal=afterQty.signum()>0?afterQty.multiply(price).setScale(4,RoundingMode.HALF_UP):afterQty.multiply(beforeAverage).setScale(4,RoundingMode.HALF_UP);variance=afterTotal.subtract(targetTotal);afterTotal=targetTotal;}
-        BigDecimal afterAverage=afterQty.signum()==0?beforeAverage:afterTotal.divide(afterQty,6,RoundingMode.HALF_UP);String no=nextCode("PURCHASE_RECEIPT","PR");
+        BigDecimal afterAverage=afterQty.signum()==0?beforeAverage:afterTotal.divide(afterQty,6,RoundingMode.HALF_UP);
         db.update("INSERT INTO purchase_receipts(receipt_no,purchase_order_id,purchase_order_item_id,warehouse_goods_id,warehouse_id,received_qty,actual_unit_price,over_receipt_reason,receipt_note,received_by) VALUES (?,?,?,?,?,?,?,?,?,?)",no,orderId,itemId,goods,warehouse,amount,price,line.get("overReceiptReason"),note,user.id());long receiptId=lastId();
         if(coveredNegative.signum()>0)db.update("INSERT INTO warehouse_goods_negative_cost_variances(purchase_receipt_id,warehouse_id,warehouse_goods_id,covered_negative_qty,variance_amount) VALUES (?,?,?,?,?)",receiptId,warehouse,goods,coveredNegative,variance);
         db.update("INSERT INTO warehouse_goods_cost_layers(warehouse_id,warehouse_goods_id,purchase_receipt_id,quantity,actual_unit_price,amount,average_before,average_after) VALUES (?,?,?,?,?,?,?,?)",warehouse,goods,receiptId,amount,price,incoming,beforeAverage,afterAverage);
         db.update("UPDATE warehouse_goods_costs SET quantity=?,total_cost=?,average_unit_cost=? WHERE warehouse_id=? AND warehouse_goods_id=?",afterQty,afterTotal,afterAverage,warehouse,goods);
-        long doc=document("RECEIPT",warehouse,goods,receiptId,null,location,amount,price,incoming,user.id());change(doc,warehouse,goods,location,"RECEIPT",pendingPutaway?ZERO:amount,pendingPutaway?amount:ZERO,price,incoming,user.id());
+        BigDecimal normalValue=good.multiply(price).setScale(4,RoundingMode.HALF_UP);
+        if(good.signum()>0){
+            long doc=document("RECEIPT",warehouse,goods,receiptId,null,location,good,price,normalValue,user.id());
+            change(doc,warehouse,goods,location,"RECEIPT",pendingPutaway?ZERO:good,pendingPutaway?good:ZERO,price,normalValue,user.id());
+        }
+        if(bad.signum()>0)defectReceipt(warehouse,goods,id(line,"ccId"),bad,price,incoming.subtract(normalValue),receiptId,no,reason,user);
         db.update("UPDATE purchase_order_items SET received_qty=received_qty+? WHERE id=?",amount,itemId);
-        db.update("UPDATE fulfillment_shortages SET status='RECEIVED',resolved_at=CURRENT_TIMESTAMP WHERE purchase_order_item_id=? AND status='PURCHASE_LINKED' AND (SELECT received_qty FROM purchase_order_items WHERE id=?)>=COALESCE(required_goods_qty,shortage_qty)",itemId,itemId);
-        return Map.of("itemId",itemId,"receiptNo",no,"quantity",amount,"locationId",location,"pendingPutaway",pendingPutaway);
+        db.update("UPDATE fulfillment_shortages SET status='RECEIVED',resolved_at=CURRENT_TIMESTAMP WHERE purchase_order_item_id=? AND status='PURCHASE_LINKED' AND (SELECT received_qty FROM purchase_order_items WHERE id=?)-COALESCE((SELECT SUM(d.quantity) FROM warehouse_goods_stock_documents d JOIN purchase_receipts r ON r.id=d.purchase_receipt_id JOIN exception_actions e ON e.document_id=d.id WHERE r.purchase_order_item_id=?),0)>=COALESCE(required_goods_qty,shortage_qty)",itemId,itemId,itemId);
+        return Map.of("itemId",itemId,"receiptNo",no,"quantity",amount,"locationId",location,"pendingPutaway",pendingPutaway,"defects",bad,"wrong",wrong);
     }
 
     private BigDecimal unplanned(long warehouse,long goods,long from){

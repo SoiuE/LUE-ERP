@@ -22,8 +22,8 @@ public final class BinCapacity {
     }
 
     static void requireUnreserved(JdbcTemplate db,long location){
-        if(!db.queryForList("SELECT id FROM warehouse_location_task_claims WHERE location_id=? AND status='OPEN' AND task_type='SPLIT' FOR UPDATE",location).isEmpty())
-            throw new IllegalArgumentException("目标库位有未完成的分箱任务，请先确认或取消");
+        if(!db.queryForList("SELECT id FROM warehouse_location_task_claims WHERE location_id=? AND status='OPEN' AND task_type IN ('SPLIT','WRONG') FOR UPDATE",location).isEmpty())
+            throw new IllegalArgumentException("目标库位有未完成的分箱任务或错发暂存，请先完成处理");
     }
 
     public static void requireRoom(JdbcTemplate db,long warehouse,long location,BigDecimal incoming){

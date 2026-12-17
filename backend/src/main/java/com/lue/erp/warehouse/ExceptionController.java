@@ -53,15 +53,23 @@ public class ExceptionController {
         auth.requirePermission(user.id(),"warehouse.location_stock.view");
         long w=warehouseId;
         var history=db.queryForList("""
-            SELECT e.document_id id,e.origin_kind kind,e.origin_id origin,e.destination zone,e.source_code sourceCode,
+            SELECT e.document_id id,e.origin_kind kind,e.origin_id origin,e.destination zone,CONCAT_WS(' / ',p.po_no,e.source_code) sourceCode,
             e.target_code targetCode,e.reference_no ref,e.remaining,d.quantity qty,d.reason,d.created_at createdAt,
             g.goods_code product,d.operator_id operatorId
             FROM exception_actions e JOIN warehouse_goods_stock_documents d ON d.id=e.document_id
+            LEFT JOIN purchase_receipts r ON r.id=d.purchase_receipt_id LEFT JOIN purchase_orders p ON p.id=r.purchase_order_id
             JOIN warehouse_goods g ON g.id=d.warehouse_goods_id WHERE d.warehouse_id=? ORDER BY d.id DESC LIMIT 500
             """,w);
         var sources=db.queryForList("SELECT s.*,g.goods_code product,g.goods_name name FROM ("+SOURCES+
             ") s JOIN warehouse_goods g ON g.id=s.goods WHERE s.qty>0 ORDER BY s.kind,s.origin DESC",w,w,w);
-        return ApiResponse.ok(Map.of("sources",sources,"targets",db.queryForList(TARGETS,w),"history",history,"routes",ROUTES));
+        var wrong=db.queryForList("""
+            SELECT a.id,a.batch_no batch,p.po_no po,s.supplier_name supplier,g.goods_code product,
+                   a.location_code code,a.quantity qty,a.description,a.tracking_no tracking,a.returned_at returnedAt
+            FROM wrong_deliveries a JOIN purchase_order_items i ON i.id=a.order_item_id
+            JOIN purchase_orders p ON p.id=i.purchase_order_id JOIN suppliers s ON s.id=p.supplier_id
+            JOIN warehouse_goods g ON g.id=i.warehouse_goods_id WHERE a.warehouse_id=? ORDER BY a.tracking_no IS NULL DESC,a.id DESC
+            """,w);
+        return ApiResponse.ok(Map.of("wrong",wrong,"sources",sources,"targets",db.queryForList(TARGETS,w),"history",history,"routes",ROUTES));
     }
 
     public record Action(long warehouseId,String kind,long origin,String destination,Long target,BigDecimal quantity,

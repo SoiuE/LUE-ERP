@@ -6,11 +6,25 @@
         <el-radio-button value="CASE">待处理批次</el-radio-button>
         <el-radio-button value="BIN">库存隔离</el-radio-button>
         <el-radio-button value="ORDER">平台退回</el-radio-button>
-        <el-radio-button value="LOG">处理记录</el-radio-button>
+        <el-radio-button value="WRONG">供应商错发</el-radio-button><el-radio-button value="LOG">处理记录</el-radio-button>
       </el-radio-group>
       <el-button style="margin-left:12px" @click="load">刷新</el-button>
       <el-input v-model="query" clearable placeholder="筛选货品、库位、原单或批次" style="margin:14px 0"/>
-      <el-table v-if="mode==='LOG'" :data="history" height="50vh" stripe>
+      <el-table v-if="mode==='WRONG'" :data="wrongRows" height="50vh" stripe>
+        <el-table-column prop="po" label="采购单" min-width="155"/>
+        <el-table-column prop="supplier" label="供应商" min-width="110"/>
+        <el-table-column prop="batch" label="到货批次" min-width="155"/>
+        <el-table-column prop="product" label="原订货品" min-width="115"/>
+        <el-table-column prop="description" label="异常说明" min-width="170"/>
+        <el-table-column prop="code" label="暂存箱" min-width="115"/>
+        <el-table-column prop="qty" label="件数" width="85"/>
+        <el-table-column label="退供物流" min-width="160"><template #default="{row}">
+          <span v-if="row.tracking">{{row.tracking}} · 已寄出</span>
+          <el-button v-else-if="manage&&outbound" link type="primary" @click="sendBack(row)">登记整箱寄回</el-button>
+          <span v-else>待寄回</span>
+        </template></el-table-column>
+      </el-table>
+      <el-table v-else-if="mode==='LOG'" :data="history" height="50vh" stripe>
         <el-table-column prop="id" label="单据" width="75"/>
         <el-table-column prop="createdAt" label="时间" min-width="155"/>
         <el-table-column prop="product" label="货品" min-width="120"/>
@@ -60,16 +74,28 @@ import {ElMessage,ElMessageBox} from 'element-plus'
 import {api} from '../api'
 type Source={kind:string,origin:number,goods:number,product:string,stage:string,code:string,qty:number}
 type Bin={id:number,code:string,zone:string,occupied:number|null,lastGoods:number|null,room:number}
-type Data={sources:Source[],targets:Bin[],routes:Record<string,string[]>,history:Record<string,unknown>[]}
+type Data={wrong:Record<string,unknown>[],sources:Source[],targets:Bin[],routes:Record<string,string[]>,history:Record<string,unknown>[]}
 const props=defineProps<{warehouseId?:number,manage:boolean,outbound:boolean}>()
 const emit=defineEmits(['changed'])
 const names:Record<string,string>={GOODS:'可用',PENDING:'待上架',RETURN:'已发货',CC:'残次隔离',TG:'待退供应商',PT:'平台待检',TT:'淘汰隔离',DS:'合格待上架',SEND:'寄回供应商',SCRAP:'报废出库'}
-const originNames:Record<string,string>={BIN:'库存',CASE:'批次',ORDER:'出库'}
+const originNames:Record<string,string>={RECEIPT:'采购收货',BIN:'库存',CASE:'批次',ORDER:'出库'}
 const root='/api/warehouse-exceptions'
 const data=ref<Data>(),open=ref(false),busy=ref(false),mode=ref('CASE'),query=ref(''),src=ref<Source>()
 const zone=ref(''),target=ref<number>(),qty=ref(1),reason=ref(''),reference=ref(''),scan=ref('')
 const matches=(row:object)=>Object.values(row).join(' ').toLowerCase().includes(query.value.trim().toLowerCase())
 const sources=computed(()=>data.value?.sources.filter(s=>s.kind===mode.value&&matches(s))||[])
+const wrongRows=computed(()=>data.value?.wrong.filter(matches)||[])
+async function sendBack(row:any){
+  let tracking=''
+  try{
+    tracking=(await ElMessageBox.prompt(row.batch+' · '+row.code+' 共 '+Number(row.qty)+' 件。寄出后释放整箱，原采购数量仍待收。','请核对实物并输入物流单号',{inputPattern:/\S/,inputErrorMessage:'请输入单号',confirmButtonText:'确认已寄出'})).value.trim()
+  }catch{return}
+  busy.value=true
+  try{
+    await api('/api/goods-procurement/wrong-deliveries/'+row.id+'/return',{method:'POST',body:JSON.stringify({tracking})})
+    ElMessage.success('已登记并释放暂存箱');emit('changed');await load()
+  }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
 const history=computed(()=>data.value?.history.filter(matches)||[])
 const isExit=(z:string)=>['SEND','SCRAP'].includes(z)
 const exit=computed(()=>isExit(zone.value))

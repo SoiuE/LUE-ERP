@@ -317,6 +317,35 @@ class WarehouseGoodsAcceptanceTest {
             com.lue.erp.warehouse.BinCapacity.requireRoom(db,1,ids.get(2),BigDecimal.ONE);
             assertThrows(IllegalArgumentException.class,()->com.lue.erp.warehouse.BinCapacity.requireRoom(db,1,ids.get(0),BigDecimal.valueOf(13)));
             assertThrows(IllegalArgumentException.class,()->racks.capacity(new WarehouseLocationsController.CapacityBatch(1,ids,BigDecimal.TEN,false),admin,request));
+            db.update("INSERT INTO suppliers(supplier_code,supplier_name) VALUES('S33','supplier33')");
+            long supplier=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+            long article=goods("receipt quality");
+            long po=((Number)proc.create(Map.of("supplierId",supplier,"warehouseId",1,"idempotencyKey","create33",
+                    "items",List.of(Map.of("goodsId",article,"quantity",100,"suggestedPrice",2))),admin).data().get("id")).longValue();
+            long item=db.queryForObject("SELECT id FROM purchase_order_items WHERE purchase_order_id=?",Long.class,po);
+            db.update("UPDATE purchase_orders SET status='CONFIRMED' WHERE id=?",po);
+            db.update("UPDATE purchase_order_items SET confirmed_qty=100 WHERE id=?",item);
+            Map<String,Object> onlyWrong=Map.of("warehouseId",1,"itemId",item,"quantity",1,"wrong",1,
+                    "tgId",tg,"qualityReason","wrong model","actualUnitPrice",2,"idempotencyKey","wrong33");
+            assertEquals("CONFIRMED",proc.receive(po,onlyWrong,admin).data().get("status"));
+            assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM purchase_receipts WHERE purchase_order_id=?",Integer.class,po));
+            long firstWrong=db.queryForObject("SELECT id FROM wrong_deliveries WHERE order_item_id=?",Long.class,item);
+            proc.returnWrong(firstWrong,Map.of("tracking","SF32"),admin);
+            var splitLine=Map.of("itemId",item,"locationId",from,"quantity",100,"actualUnitPrice",2,"defects",8,"wrong",2,"ccId",cc,"tgId",tg,"qualityReason","wrong color");
+            Map<String,Object> inbound=Map.of("warehouseId",1,"items",List.of(splitLine),"idempotencyKey","receive33");
+            assertTrue(proc.qualityBins(1,admin).data().toString().contains("CC-BIN-0012"));
+            assertEquals("PARTIALLY_RECEIVED",proc.receive(po,inbound,admin).data().get("status"));
+            proc.receive(po,inbound,admin);
+            assertEquals(98,db.queryForObject("SELECT received_qty FROM purchase_order_items WHERE id=?",Integer.class,item));
+            assertEquals(196,db.queryForObject("SELECT total_cost FROM warehouse_goods_costs WHERE warehouse_goods_id=?",Integer.class,article));
+            assertEquals(8,db.queryForObject("SELECT abnormal_qty FROM warehouse_goods_location_balances WHERE warehouse_goods_id=? AND location_id=?",Integer.class,article,cc));
+            assertEquals(90,db.queryForObject("SELECT pending_putaway_qty FROM warehouse_goods_location_balances WHERE warehouse_goods_id=? AND location_id=?",Integer.class,article,from));
+            long custody=db.queryForObject("SELECT id FROM wrong_deliveries WHERE order_item_id=? AND tracking_no IS NULL",Long.class,item);
+            assertFalse(proc.qualityBins(1,admin).data().toString().contains("TG-BIN-0012"));
+            proc.returnWrong(custody,Map.of("tracking","SF33"),admin);
+            proc.returnWrong(custody,Map.of("tracking","SF33"),admin);
+            assertTrue(exceptions.list(1,admin).data().toString().contains("SF33"));
+            assertTrue(proc.qualityBins(1,admin).data().toString().contains("TG-BIN-0012"));
         });
     }
 
