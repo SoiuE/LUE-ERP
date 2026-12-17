@@ -163,6 +163,37 @@ class WarehouseGoodsAcceptanceTest {
             var created=(List<?>)racks.rackPlan(reverse,true,admin,request).data().get("cells");
             assertEquals(new Cell(zone+"-TZ-0001",zone+"-A-02-03",2,3,"已建"),created.get(0));
         }
+        racks.rackPlan(new RackPlan(1,"BH","B","TZ",2,2,List.of(1),false,false),true,admin,request);
+        var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            long good=goods("test placement");
+            db.update("UPDATE warehouse_goods SET goods_code='TZ-0017' WHERE id=?",good);
+            var ids=db.queryForList("SELECT id FROM warehouse_locations WHERE location_code IN ('TZ-0017','BH-TZ-0001','BH-TZ-0002') ORDER BY location_code DESC",Long.class);
+            var batch=new WarehouseLocationsController.CapacityBatch(1,ids,BigDecimal.valueOf(50),false);
+            assertThrows(AccessDeniedException.class,()->racks.capacity(batch,denied,request));
+            racks.capacity(batch,admin,request);
+            db.update("INSERT INTO warehouse_goods_location_balances(warehouse_id,warehouse_goods_id,location_id,position_status,available_qty) VALUES(1,?,?,'LOCATED',38)",good,ids.get(0));
+            racks.assign(Map.of("warehouseId",1,"locationId",ids.get(1),"warehouseGoodsId",good,"isPrimaryPick",false),admin,request);
+            var data=racks.placement(1,good,BigDecimal.valueOf(80),admin).data();
+            var lines=(List<?>)data.get("lines");
+            assertEquals(3,lines.size());
+            assertEquals(List.of(12,50,18),lines.stream().map(x->((BigDecimal)((Map<?,?>)x).get("quantity")).intValueExact()).toList());
+            assertTrue(lines.get(1).toString().contains("BH-TZ-0002"));
+            assertThrows(IllegalArgumentException.class,()->com.lue.erp.warehouse.BinCapacity.requireRoom(db,1,ids.get(0),BigDecimal.valueOf(13)));
+            assertThrows(IllegalArgumentException.class,()->racks.capacity(new WarehouseLocationsController.CapacityBatch(1,ids,BigDecimal.TEN,false),admin,request));
+        });
+    }
+
+    @Test void previewDoesNotAllocate() {
+        long a=goods("old1"),b=goods("old2");
+        long cat=db.queryForObject("SELECT id FROM goods_categories WHERE code='TZ'",Long.class);
+        var ids=List.of(b,a);
+        assertThrows(AccessDeniedException.class,()->controller.codePreview(cat,ids,denied));
+        var result=controller.codePreview(cat,ids,admin).data();
+        assertEquals(result,controller.codePreview(cat,ids,admin).data());
+        assertTrue(result.toString().contains("TZ-0002"));
+        assertEquals(1L,db.queryForObject("SELECT next_number FROM goods_categories WHERE id=?",Long.class,cat));
     }
 
     @AfterAll void close() {

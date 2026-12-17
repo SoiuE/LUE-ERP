@@ -10,9 +10,9 @@
     </div>
     <el-tabs v-model="tab" @tab-change="refresh">
       <el-tab-pane label="库位档案" name="locations" v-if="canViewLocations">
-        <div class="master-toolbar"><el-input v-model="locationQuery" clearable placeholder="搜索仓库、区域、货架、层、位或编码" style="max-width:320px" @keyup.enter="loadLocations"/><el-button @click="loadLocations">筛选</el-button><RackPlanner v-if="canManage" :warehouse-id="warehouseId" @changed="refresh"/><el-button v-if="canManage" @click="openNode">新增区域 / 货架 / 层</el-button><el-button v-if="canManage" type="primary" @click="openLocation()">新增库位</el-button></div>
+        <div class="master-toolbar"><el-input v-model="locationQuery" clearable placeholder="搜索仓库、区域、货架、层、位或编码" style="max-width:320px" @keyup.enter="loadLocations"/><el-button @click="loadLocations">筛选</el-button><CapacityPlanner v-if="canViewStock" :manage="canManage" :warehouse-id="warehouseId" :locations="allLocations" :goods="goods" @changed="refresh"/><RackPlanner v-if="canManage" :warehouse-id="warehouseId" @changed="refresh"/><el-button v-if="canManage" @click="openNode">新增区域 / 货架 / 层</el-button><el-button v-if="canManage" type="primary" @click="openLocation()">新增库位</el-button></div>
         <WarehouseTable name="locations" :user-id="props.user?.id" :data="locations" :loading="loading" empty="暂无库位"
-      identity="库位编码" :columns="['库位编码', '货架编码', '具体位置', '扫码编码', '类型', '状态', ...(canManage ? ['操作'] : [])]"
+      identity="库位编码" :columns="['库位编码', '货架编码', '具体位置', '扫码编码', '容量', '类型', '状态', ...(canManage ? ['操作'] : [])]"
       v-slot="{ shown, width, pin }">
       <el-table-column :fixed="pin ? 'left' : false" label="库位编码" prop="locationCode" :min-width="width('库位编码', 155)"><template #default="{row}">
         <el-button link type="primary" style="font-weight:700;font-size:15px;white-space:normal;overflow-wrap:anywhere" @click="inspectLocation(row)">{{row.locationCode}}</el-button>
@@ -20,6 +20,7 @@
       <el-table-column v-if="shown('货架编码')" label="货架编码" prop="shelfCode" :min-width="width('货架编码', 115)"/>
       <el-table-column v-if="shown('具体位置')" label="具体位置" :min-width="width('具体位置', 260)"><template #default="{row}">{{locationPath(row)}} <el-button link type="primary" @click="inspectLocation(row)">详情</el-button></template></el-table-column>
       <el-table-column v-if="shown('扫码编码')" prop="scanCode" label="扫码编码" :min-width="width('扫码编码', 150)"><template #default="{row}">{{row.scanCode || '编码冲突，请核对'}}</template></el-table-column>
+      <el-table-column v-if="shown('容量')" label="容量" :width="width('容量',110)"><template #default="{row}">{{row.capacityQty??'未设置'}}</template></el-table-column>
       <el-table-column v-if="shown('类型')" label="类型" :width="width('类型', 120)"><template #default="s">{{ typeLabel(s.row.locationType) }}</template></el-table-column>
       <el-table-column v-if="shown('状态')" label="状态" :width="width('状态', 90)"><template #default="s"><el-tag :type="s.row.status==='ACTIVE'?'success':'info'">{{ s.row.status==='ACTIVE'?'启用':'停用' }}</el-tag></template></el-table-column>
       <el-table-column v-if="canManage && shown('操作')" :fixed="pin ? 'right' : false" label="操作" :width="width('操作', 180)"><template #default="s"><el-button link type="primary" @click="openLocation(s.row)">编辑</el-button><el-button v-if="s.row.status==='ACTIVE'" link type="warning" @click="changeStatus(s.row,false)">停用</el-button><el-button v-else link type="success" @click="changeStatus(s.row,true)">启用</el-button></template></el-table-column>
@@ -71,6 +72,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import CapacityPlanner from '../components/CapacityPlanner.vue'
 import RackPlanner from '../components/RackPlanner.vue'
 import WarehouseDetail from '../components/WarehouseDetail.vue'
 const inspector=ref<InstanceType<typeof WarehouseDetail>>()

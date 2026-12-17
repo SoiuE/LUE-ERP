@@ -216,6 +216,7 @@ public class GoodsProcurementController {
     }
 
     private void change(long doc,long warehouse,long goods,long location,String type,BigDecimal availableDelta,BigDecimal pendingDelta,BigDecimal unit,BigDecimal value,long operator) {
+        BinCapacity.requireRoom(db,warehouse,location,availableDelta.add(pendingDelta));
         db.update("INSERT IGNORE INTO warehouse_goods_location_balances(warehouse_id,warehouse_goods_id,location_id,position_status) VALUES (?,?,?,'LOCATED')",warehouse,goods,location);
         Map<String,Object> before=db.queryForMap("SELECT available_qty,pending_putaway_qty FROM warehouse_goods_location_balances WHERE warehouse_id=? AND warehouse_goods_id=? AND location_id=? FOR UPDATE",warehouse,goods,location);
         BigDecimal available=dec(before.get("available_qty")),pending=dec(before.get("pending_putaway_qty"));BigDecimal nextAvailable=available.add(availableDelta),nextPending=pending.add(pendingDelta);

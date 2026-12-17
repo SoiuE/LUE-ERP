@@ -1,7 +1,7 @@
 <template>
   <section class="master-page">
     <WarehouseDetail ref="inspector"/>
-    <div class="management-head"><div><div class="eyebrow">PRODUCT DATA <span>/</span> WAREHOUSE GOODS</div><h1>仓库货品</h1><p>维护实际采购、存放和拣货的货品主档。此页面不会调整现有 SKU 库存。</p></div><div v-if="canManage"><SalesSpecs ref="sales"/><GoodsCategories :items="categories" @changed="refreshCategories"/><el-button type="primary" @click="openCreate">＋ 新增货品</el-button></div></div>
+    <div class="management-head"><div><div class="eyebrow">PRODUCT DATA <span>/</span> WAREHOUSE GOODS</div><h1>仓库货品</h1><p>维护实际采购、存放和拣货的货品主档。此页面不会调整现有 SKU 库存。</p></div><div v-if="canManage"><SalesSpecs ref="sales"/><LegacyCodePreview :items="items" :categories="categories"/><GoodsCategories :items="categories" @changed="refreshCategories"/><el-button type="primary" @click="openCreate">＋ 新增货品</el-button></div></div>
     <div class="master-toolbar"><el-input v-model="q" clearable placeholder="搜索编码、名称、规格或条码" style="max-width:360px" @keyup.enter="search"/><el-select v-model="status" clearable placeholder="全部状态" @change="search"><el-option label="启用" value="ACTIVE"/><el-option label="停用" value="INACTIVE"/></el-select><el-button @click="search">查询</el-button></div>
     <WarehouseTable name="items" :user-id="props.user?.id" :data="items" :loading="loading" empty="暂无仓库货品"
       identity="货品编码" :columns="['主图', '货品编码', '品类', '货品名称', '规格', '条码', '单位', '默认供应商', '参考采购价（人民币）', '状态', ...(canViewLocations ? ['库位'] : []), ...(canViewImages ? ['图片'] : []), ...(canManage ? ['操作'] : [])]" :total="total" :page="page" @paginate="paginate"
@@ -30,6 +30,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import LegacyCodePreview from '../components/LegacyCodePreview.vue'
 import SalesSpecs from '../components/SalesSpecs.vue'
 import GoodsCategories from '../components/GoodsCategories.vue'
 import WarehouseDetail from '../components/WarehouseDetail.vue'

@@ -23,6 +23,81 @@ public class WarehouseLocationsController {
         this.db = db; this.auth = auth; this.json = json;
     }
 
+    public record CapacityBatch(long warehouseId,List<Long> ids,java.math.BigDecimal capacity,boolean clear) {}
+
+    @PostMapping("/capacity") @Transactional
+    public ApiResponse<Map<String,Object>> capacity(@RequestBody CapacityBatch batch,
+            @AuthenticationPrincipal AuthUser user,HttpServletRequest req){
+        manage(user);
+        stockView(user);
+        warehouse(batch.warehouseId(),true);
+        if(batch.ids()==null || batch.ids().isEmpty() || batch.ids().size()>1000 ||
+                batch.ids().stream().anyMatch(Objects::isNull) || new HashSet<>(batch.ids()).size()!=batch.ids().size())
+            throw new IllegalArgumentException("请选择 1 至 1000 个不同库位");
+        if(batch.clear()!=(batch.capacity()==null)) throw new IllegalArgumentException("请指定容量或明确选择取消限制");
+        BinCapacity.validate(batch.capacity());
+        Map<String,Object> previous=new LinkedHashMap<>();
+        for(long id:batch.ids().stream().sorted().toList()){
+            var rows=db.queryForList("SELECT location_code,capacity_qty FROM warehouse_locations WHERE id=? AND warehouse_id=? AND status='ACTIVE' FOR UPDATE",id,batch.warehouseId());
+            if(rows.isEmpty())throw new IllegalArgumentException("存在停用或非本仓库位，请刷新");
+            var row=rows.get(0);
+            if(!batch.clear() && BinCapacity.used(db,id,true).compareTo(batch.capacity())>0)
+                throw new IllegalArgumentException(row.get("location_code")+" 的已有数量超过目标容量，整批未修改");
+            previous.put(String.valueOf(id),row.get("capacity_qty"));
+            db.update("UPDATE warehouse_locations SET capacity_qty=? WHERE id=?",batch.capacity(),id);
+        }
+        audit(user,req,"location.capacity","warehouse",batch.warehouseId(),Map.of("before",previous,"request",batch));
+        return ApiResponse.ok(Map.of("count",previous.size()));
+    }
+
+    @GetMapping("/placement-preview")
+    @Transactional(readOnly=true)
+    public ApiResponse<Map<String,Object>> placement(@RequestParam long warehouseId,@RequestParam long goodsId,
+            @RequestParam java.math.BigDecimal quantity,@AuthenticationPrincipal AuthUser user){
+        view(user);stockView(user);warehouse(warehouseId,true);good(goodsId);
+        BinCapacity.validate(quantity);
+        var candidates=db.queryForList("""
+            SELECT l.id,l.location_code code,l.capacity_qty capacity,
+              CASE WHEN a.node_code='RC' THEN 1
+                   WHEN EXISTS(SELECT 1 FROM warehouse_goods_location_assignments t
+                     WHERE t.location_id=l.id AND t.warehouse_goods_id=g.id AND t.status='ACTIVE')
+                     OR EXISTS(SELECT 1 FROM warehouse_goods_location_balances b WHERE b.location_id=l.id
+                       AND b.warehouse_goods_id=g.id AND b.available_qty>0) THEN 2 ELSE 3 END priorityNo
+            FROM warehouse_locations l
+            JOIN warehouse_location_nodes v ON v.id=l.level_id
+            JOIN warehouse_location_nodes s ON s.id=v.parent_id
+            JOIN warehouse_location_nodes a ON a.id=s.parent_id
+            JOIN warehouse_goods g ON g.id=?
+            LEFT JOIN goods_code_issues i ON i.goods_id=g.id
+            WHERE l.warehouse_id=? AND l.status='ACTIVE' AND l.capacity_qty IS NOT NULL
+            AND ((a.node_code='RC' AND l.location_type='PRIMARY_PICK'
+                 AND l.location_code=COALESCE(i.display_code,g.goods_code)
+                 AND NOT EXISTS(SELECT 1 FROM warehouse_goods_location_assignments t
+                   WHERE t.warehouse_id=l.warehouse_id AND t.warehouse_goods_id=g.id
+                   AND t.is_primary_pick=TRUE AND t.status='ACTIVE' AND t.location_id<>l.id))
+              OR (a.node_code='BH' AND l.location_type='STORAGE'))
+            AND NOT EXISTS(SELECT 1 FROM warehouse_goods_location_assignments t
+              WHERE t.location_id=l.id AND t.status='ACTIVE' AND t.warehouse_goods_id<>g.id)
+            AND NOT EXISTS(SELECT 1 FROM warehouse_goods_location_balances b WHERE b.location_id=l.id
+              AND (b.abnormal_qty<>0 OR b.available_qty<0 OR (b.warehouse_goods_id<>g.id
+              AND (b.available_qty<>0 OR b.locked_qty<>0 OR b.pending_putaway_qty<>0))))
+            AND NOT EXISTS(SELECT 1 FROM warehouse_location_task_claims c WHERE c.location_id=l.id AND c.status='OPEN')
+            ORDER BY priorityNo,l.location_code
+            """,goodsId,warehouseId);
+        var remaining=quantity;
+        List<Map<String,Object>> lines=new ArrayList<>();
+        for(var row:candidates){
+            long id=((Number)row.get("id")).longValue();
+            var free=((java.math.BigDecimal)row.get("capacity")).subtract(BinCapacity.used(db,id,false));
+            if(free.signum()<=0)continue;
+            var put=remaining.min(free);
+            lines.add(Map.of("code",row.get("code"),"priority",row.get("priorityNo"),"free",free,"quantity",put));
+            remaining=remaining.subtract(put);
+            if(remaining.signum()==0)break;
+        }
+        return ApiResponse.ok(Map.of("lines",lines,"remaining",remaining));
+    }
+
     public record RackPlan(long warehouseId,String area,String shelf,String category,long start,long end,
                            List<Integer> widths,boolean topDown,boolean rightFirst) {}
     public record Cell(String code,String address,int level,int slot,String state) {}
@@ -165,7 +240,7 @@ public class WarehouseLocationsController {
     public ApiResponse<Map<String,Object>> locations(@RequestParam long warehouseId,@RequestParam(required=false) Long goodsId,
             @RequestParam(required=false) String q,@RequestParam(required=false) String status,@AuthenticationPrincipal AuthUser user) {
         lookupView(user); warehouse(warehouseId,false);
-        StringBuilder sql=new StringBuilder("SELECT l.id,l.warehouse_id warehouseId,l.level_id levelId,l.location_code locationCode,l.slot_code slotCode,l.location_name locationName,l.scan_code scanCode,l.location_type locationType,l.status,l.note, a.node_code areaCode,a.node_name areaName,s.node_code shelfCode,s.node_name shelfName,v.node_code levelCode,v.node_name levelName FROM warehouse_locations l JOIN warehouse_location_nodes v ON v.id=l.level_id JOIN warehouse_location_nodes s ON s.id=v.parent_id JOIN warehouse_location_nodes a ON a.id=s.parent_id WHERE l.warehouse_id=?");
+        StringBuilder sql=new StringBuilder("SELECT l.id,l.capacity_qty capacityQty,l.warehouse_id warehouseId,l.level_id levelId,l.location_code locationCode,l.slot_code slotCode,l.location_name locationName,l.scan_code scanCode,l.location_type locationType,l.status,l.note, a.node_code areaCode,a.node_name areaName,s.node_code shelfCode,s.node_name shelfName,v.node_code levelCode,v.node_name levelName FROM warehouse_locations l JOIN warehouse_location_nodes v ON v.id=l.level_id JOIN warehouse_location_nodes s ON s.id=v.parent_id JOIN warehouse_location_nodes a ON a.id=s.parent_id WHERE l.warehouse_id=?");
         List<Object> args=new ArrayList<>();args.add(warehouseId);
         if(goodsId!=null){sql.append(" AND EXISTS (SELECT 1 FROM warehouse_goods_location_assignments x WHERE x.location_id=l.id AND x.warehouse_goods_id=? AND x.status='ACTIVE')");args.add(goodsId);}
         if(q!=null&&!q.isBlank()){

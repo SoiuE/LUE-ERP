@@ -68,6 +68,34 @@ public class WarehouseGoodsController {
         return ApiResponse.ok(Map.of("id",id));
     }
 
+    @GetMapping("/api/warehouse-goods/code-preview")
+    @Transactional(readOnly=true,isolation=org.springframework.transaction.annotation.Isolation.REPEATABLE_READ)
+    public ApiResponse<Map<String,Object>> codePreview(@RequestParam long categoryId,@RequestParam List<Long> ids,
+            @AuthenticationPrincipal AuthUser user){
+        manageGoods(user);
+        if(ids.isEmpty() || ids.size()>100 || new HashSet<>(ids).size()!=ids.size() || ids.stream().anyMatch(Objects::isNull))
+            throw new IllegalArgumentException("请选择 1 至 100 个不同的历史货品");
+        var categories=db.queryForList("SELECT code,next_number FROM goods_categories WHERE id=? AND enabled=TRUE",categoryId);
+        if(categories.isEmpty()) throw new IllegalArgumentException("请选择启用品类");
+        var category=categories.get(0);
+        long next=((Number)category.get("next_number")).longValue();
+        var rows=db.queryForList("""
+            SELECT g.id,g.goods_code oldCode,g.goods_name goodsName,g.status
+            FROM warehouse_goods g LEFT JOIN goods_code_issues i ON i.goods_id=g.id
+            WHERE i.goods_id IS NULL AND g.is_deleted=FALSE AND g.id IN (
+            """+String.join(",",Collections.nCopies(ids.size(),"?"))+") ORDER BY g.id",ids.toArray());
+        if(rows.size()!=ids.size()) throw new IllegalArgumentException("包含已发号或不存在的货品，请刷新");
+        for(var row:rows){
+            String candidate;
+            do {
+                candidate=category.get("code")+"-"+String.format(Locale.ROOT,"%04d",next);
+                next=Math.incrementExact(next);
+            } while(!db.queryForList("SELECT id FROM warehouse_goods WHERE goods_code=?",candidate).isEmpty());
+            row.put("proposed",candidate);
+        }
+        return ApiResponse.ok(Map.of("items",rows));
+    }
+
     private record Issue(long category,long serial,String code,String key) {}
 
     private Issue allocate(long category,String key) {
