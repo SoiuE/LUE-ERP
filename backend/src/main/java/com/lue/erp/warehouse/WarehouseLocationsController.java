@@ -41,6 +41,7 @@ public class WarehouseLocationsController {
             var rows=db.queryForList("SELECT location_code,capacity_qty FROM warehouse_locations WHERE id=? AND warehouse_id=? AND status='ACTIVE' FOR UPDATE",id,batch.warehouseId());
             if(rows.isEmpty())throw new IllegalArgumentException("存在停用或非本仓库位，请刷新");
             var row=rows.get(0);
+            BinCapacity.requireUnreserved(db,id);
             if(!batch.clear() && BinCapacity.used(db,id,true).compareTo(batch.capacity())>0)
                 throw new IllegalArgumentException(row.get("location_code")+" 的已有数量超过目标容量，整批未修改");
             previous.put(String.valueOf(id),row.get("capacity_qty"));
@@ -55,6 +56,10 @@ public class WarehouseLocationsController {
     public ApiResponse<Map<String,Object>> placement(@RequestParam long warehouseId,@RequestParam long goodsId,
             @RequestParam java.math.BigDecimal quantity,@AuthenticationPrincipal AuthUser user){
         view(user);stockView(user);warehouse(warehouseId,true);good(goodsId);
+        return ApiResponse.ok(suggest(db,warehouseId,goodsId,quantity));
+    }
+
+    static Map<String,Object> suggest(JdbcTemplate db,long warehouseId,long goodsId,java.math.BigDecimal quantity){
         BinCapacity.validate(quantity);
         var candidates=db.queryForList("""
             SELECT l.id,l.location_code code,l.capacity_qty capacity,
@@ -91,11 +96,11 @@ public class WarehouseLocationsController {
             var free=((java.math.BigDecimal)row.get("capacity")).subtract(BinCapacity.used(db,id,false));
             if(free.signum()<=0)continue;
             var put=remaining.min(free);
-            lines.add(Map.of("code",row.get("code"),"priority",row.get("priorityNo"),"free",free,"quantity",put));
+            lines.add(Map.of("locationId",id,"code",row.get("code"),"priority",row.get("priorityNo"),"free",free,"quantity",put));
             remaining=remaining.subtract(put);
             if(remaining.signum()==0)break;
         }
-        return ApiResponse.ok(Map.of("lines",lines,"remaining",remaining));
+        return Map.of("lines",lines,"remaining",remaining);
     }
 
     public record RackPlan(long warehouseId,String area,String shelf,String category,long start,long end,
@@ -263,7 +268,7 @@ public class WarehouseLocationsController {
 
     @PutMapping("/{id}") @Transactional
     public ApiResponse<Map<String,Object>> updateLocation(@PathVariable long id,@RequestBody Map<String,Object> body,@AuthenticationPrincipal AuthUser user,HttpServletRequest req) {
-        manage(user);Map<String,Object> before=lockedLocation(id);long warehouseId=((Number)before.get("warehouseId")).longValue();
+        manage(user);Map<String,Object> before=lockedLocation(id);BinCapacity.requireUnreserved(db,id);long warehouseId=((Number)before.get("warehouseId")).longValue();
         long levelId=number(body.get("levelId"),"层");level(warehouseId,levelId);
         String type=choice(body.get("locationType"),"库位类型","STORAGE","PRIMARY_PICK","PENDING_PUTAWAY","TEMPORARY","QUARANTINE");
         String slotCode=code(body.get("slotCode"),40,"位编码");
@@ -307,7 +312,7 @@ public class WarehouseLocationsController {
     @PostMapping("/assignments") @Transactional
     public ApiResponse<Map<String,Object>> assign(@RequestBody Map<String,Object> body,@AuthenticationPrincipal AuthUser user,HttpServletRequest req) {
         manage(user);long warehouseId=number(body.get("warehouseId"),"仓库"),goodsId=number(body.get("warehouseGoodsId"),"货品"),locationId=number(body.get("locationId"),"库位");
-        warehouse(warehouseId,true);good(goodsId);Map<String,Object> location=lockedLocation(locationId);
+        warehouse(warehouseId,true);good(goodsId);Map<String,Object> location=lockedLocation(locationId);BinCapacity.requireUnreserved(db,locationId);
         if(((Number)location.get("warehouseId")).longValue()!=warehouseId||!"ACTIVE".equals(location.get("status")))throw new IllegalArgumentException("请选择当前仓库的启用库位");
         boolean primary=Boolean.TRUE.equals(body.get("isPrimaryPick"));
         if(primary && !"PRIMARY_PICK".equals(location.get("locationType")))throw new IllegalArgumentException("主拣货位必须使用主拣货类型库位");
@@ -325,6 +330,7 @@ public class WarehouseLocationsController {
     public ApiResponse<Map<String,Object>> unassign(@PathVariable long id,@AuthenticationPrincipal AuthUser user,HttpServletRequest req) {
         manage(user);Map<String,Object> before=db.queryForMap("SELECT id,warehouse_id warehouseId,warehouse_goods_id warehouseGoodsId,location_id locationId,status,is_primary_pick isPrimaryPick FROM warehouse_goods_location_assignments WHERE id=? FOR UPDATE",id);
         long locationId=((Number)before.get("locationId")).longValue(),goodsId=((Number)before.get("warehouseGoodsId")).longValue();
+        BinCapacity.requireUnreserved(db,locationId);
         Long occupied=db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_balances WHERE warehouse_goods_id=? AND location_id=? AND (available_qty<>0 OR locked_qty<>0 OR pending_putaway_qty<>0 OR abnormal_qty<>0)",Long.class,goodsId,locationId);
         if(occupied!=null&&occupied>0)throw new IllegalArgumentException("该货品在此库位仍有数量，请先通过业务单据移库或调整，再解绑");
         db.update("UPDATE warehouse_goods_location_assignments SET status='INACTIVE',is_primary_pick=FALSE WHERE id=?",id);
@@ -342,9 +348,22 @@ public class WarehouseLocationsController {
     @GetMapping("/stock-details")
     public ApiResponse<Map<String,Object>> stockDetails(@RequestParam long warehouseId,@RequestParam(required=false) Long goodsId,@RequestParam(required=false) Long locationId,@AuthenticationPrincipal AuthUser user) {
         stockView(user);warehouse(warehouseId,false);
-        String sql="SELECT b.id,b.warehouse_goods_id warehouseGoodsId,g.goods_code goodsCode,g.goods_name goodsName,g.unit,b.location_id locationId,b.position_status positionStatus,CASE WHEN b.position_status='HISTORICAL_UNLOCATED' THEN '历史未定位' ELSE l.location_code END locationCode,l.location_type locationType,b.available_qty availableQty,b.locked_qty lockedQty,b.pending_putaway_qty pendingPutawayQty,b.abnormal_qty abnormalQty,b.updated_at updatedAt FROM warehouse_goods_location_balances b JOIN warehouse_goods g ON g.id=b.warehouse_goods_id LEFT JOIN warehouse_locations l ON l.id=b.location_id WHERE b.warehouse_id=?"+(goodsId==null?"":" AND b.warehouse_goods_id=?")+(locationId==null?"":" AND b.location_id=?")+" ORDER BY g.goods_code,b.position_status,b.location_id LIMIT 1000";
+        String sql="SELECT b.id,b.warehouse_goods_id warehouseGoodsId,g.goods_code goodsCode,g.goods_name goodsName,g.unit,a.node_name areaName,b.location_id locationId,b.position_status positionStatus,CASE WHEN b.position_status='HISTORICAL_UNLOCATED' THEN '历史未定位' ELSE l.location_code END locationCode,l.location_type locationType,b.available_qty availableQty,b.locked_qty lockedQty,b.pending_putaway_qty pendingPutawayQty,b.abnormal_qty abnormalQty,b.updated_at updatedAt FROM warehouse_goods_location_balances b JOIN warehouse_goods g ON g.id=b.warehouse_goods_id LEFT JOIN warehouse_locations l ON l.id=b.location_id LEFT JOIN warehouse_location_nodes lv ON lv.id=l.level_id LEFT JOIN warehouse_location_nodes sh ON sh.id=lv.parent_id LEFT JOIN warehouse_location_nodes a ON a.id=sh.parent_id WHERE b.warehouse_id=?"+(goodsId==null?"":" AND b.warehouse_goods_id=?")+(locationId==null?"":" AND b.location_id=?")+" ORDER BY g.goods_code,b.position_status,b.location_id LIMIT 1000";
         List<Object> args=new ArrayList<>();args.add(warehouseId);if(goodsId!=null)args.add(goodsId);if(locationId!=null)args.add(locationId);
-        return ApiResponse.ok(Map.of("items",db.queryForList(sql,args.toArray()),"basis","LOCATION_BALANCES_ONLY","legacySkuStockIncluded",false));
+        var areas=goodsId==null?List.of():db.queryForList("""
+            SELECT COALESCE(a.node_name,'历史未定位') areaName,
+              SUM(b.available_qty+b.locked_qty+b.pending_putaway_qty+b.abnormal_qty) physicalQty,
+              SUM(CASE WHEN l.status='ACTIVE' AND l.location_type IN ('PRIMARY_PICK','STORAGE','TEMPORARY')
+                  AND a.node_code NOT IN ('TT','PT','CC','TG') THEN b.available_qty ELSE 0 END) pickQty,
+              SUM(b.locked_qty) lockedQty,SUM(b.pending_putaway_qty) pendingQty,SUM(b.abnormal_qty) abnormalQty
+            FROM warehouse_goods_location_balances b JOIN warehouse_goods g ON g.id=b.warehouse_goods_id
+            LEFT JOIN warehouse_locations l ON l.id=b.location_id
+            LEFT JOIN warehouse_location_nodes lv ON lv.id=l.level_id
+            LEFT JOIN warehouse_location_nodes sh ON sh.id=lv.parent_id
+            LEFT JOIN warehouse_location_nodes a ON a.id=sh.parent_id
+            WHERE b.warehouse_id=? AND b.warehouse_goods_id=? AND g.is_deleted=FALSE
+            """+(locationId==null?"":" AND b.location_id=?")+" GROUP BY a.id,a.node_name ORDER BY a.id",args.toArray());
+        return ApiResponse.ok(Map.of("items",db.queryForList(sql,args.toArray()),"areas",areas,"basis","LOCATION_BALANCES_ONLY","legacySkuStockIncluded",false));
     }
 
     private static String scanCode(Map<String,Object> body,String locationCode,Map<String,Object> before){

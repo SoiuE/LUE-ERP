@@ -21,9 +21,15 @@ public final class BinCapacity {
                 .stream().reduce(BigDecimal.ZERO,BigDecimal::add);
     }
 
+    static void requireUnreserved(JdbcTemplate db,long location){
+        if(!db.queryForList("SELECT id FROM warehouse_location_task_claims WHERE location_id=? AND status='OPEN' AND task_type='SPLIT' FOR UPDATE",location).isEmpty())
+            throw new IllegalArgumentException("目标库位有未完成的分箱任务，请先确认或取消");
+    }
+
     public static void requireRoom(JdbcTemplate db,long warehouse,long location,BigDecimal incoming){
         if(incoming.signum()<=0)return;
         var row=db.queryForMap("SELECT capacity_qty,location_code FROM warehouse_locations WHERE warehouse_id=? AND id=? FOR UPDATE",warehouse,location);
+        requireUnreserved(db,location);
         BigDecimal limit=(BigDecimal)row.get("capacity_qty");
         if(limit==null)return;
         BigDecimal free=limit.subtract(used(db,location,true));

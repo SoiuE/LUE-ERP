@@ -180,6 +180,34 @@ class WarehouseGoodsAcceptanceTest {
             assertEquals(3,lines.size());
             assertEquals(List.of(12,50,18),lines.stream().map(x->((BigDecimal)((Map<?,?>)x).get("quantity")).intValueExact()).toList());
             assertTrue(lines.get(1).toString().contains("BH-TZ-0002"));
+            var proc=new com.lue.erp.warehouse.GoodsProcurementController(db,context.getBean(AuthService.class),new ObjectMapper());
+            db.update("INSERT INTO warehouse_locations(warehouse_id,level_id,location_code,slot_code,location_type,created_by) SELECT 1,level_id,'PENDING-15','P15','PENDING_PUTAWAY',1 FROM warehouse_locations WHERE id=?",ids.get(0));
+            long from=db.queryForObject("SELECT id FROM warehouse_locations WHERE location_code='PENDING-15'",Long.class);
+            db.update("INSERT INTO warehouse_goods_location_balances(warehouse_id,warehouse_goods_id,location_id,position_status,pending_putaway_qty) VALUES(1,?,?,'LOCATED',80)",good,from);
+            db.update("INSERT INTO warehouse_goods_costs(warehouse_id,warehouse_goods_id,quantity,total_cost,average_unit_cost,cost_status) VALUES(1,?,118,118,1,'ACTUAL')",good);
+            Map<String,Object> payload=Map.of("warehouseId",1,"goodsId",good,"sourceLocationId",from,"idempotencyKey","t15");
+            assertThrows(AccessDeniedException.class,()->proc.split(payload,denied));
+            var tasks=(List<?>)proc.split(payload,admin).data().get("items");
+            assertEquals(3,tasks.size());
+            assertEquals(tasks,proc.split(payload,admin).data().get("items"));
+            assertThrows(IllegalArgumentException.class,()->proc.putaway(Map.of("warehouseId",1,"goodsId",good,"sourceLocationId",from,"targetLocationId",ids.get(1),"quantity",1,"idempotencyKey","manual15"),admin));
+            long firstId=((Number)((Map<?,?>)tasks.get(0)).get("id")).longValue();
+            assertThrows(IllegalArgumentException.class,()->proc.closeSplit(firstId,"confirm",Map.of("scan","WRONG"),admin));
+            for(int n=0;n<2;n++){
+                var item=(Map<?,?>)tasks.get(n);
+                long task=((Number)item.get("id")).longValue();
+                proc.closeSplit(task,"confirm",Map.of("scan",item.get("code")),admin);
+                proc.closeSplit(task,"confirm",Map.of("scan",item.get("code")),admin);
+            }
+            assertEquals(18,db.queryForObject("SELECT pending_putaway_qty FROM warehouse_goods_location_balances WHERE location_id=? AND warehouse_goods_id=?",Integer.class,from,good));
+            assertEquals(100,db.queryForObject("SELECT SUM(available_qty) FROM warehouse_goods_location_balances WHERE warehouse_goods_id=?",Integer.class,good));
+            assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_assignments WHERE warehouse_goods_id=? AND is_primary_pick=TRUE",Integer.class,good));
+            assertThrows(IllegalArgumentException.class,()->com.lue.erp.warehouse.BinCapacity.requireRoom(db,1,ids.get(2),BigDecimal.ONE));
+            var areas=(List<?>)racks.stockDetails(1,good,null,admin).data().get("areas");
+            assertEquals(118,areas.stream().mapToInt(x->((Number)((Map<?,?>)x).get("physicalQty")).intValue()).sum());
+            assertEquals(100,areas.stream().mapToInt(x->((Number)((Map<?,?>)x).get("pickQty")).intValue()).sum());
+            proc.closeSplit(((Number)((Map<?,?>)tasks.get(2)).get("id")).longValue(),"cancel",Map.of(),admin);
+            com.lue.erp.warehouse.BinCapacity.requireRoom(db,1,ids.get(2),BigDecimal.ONE);
             assertThrows(IllegalArgumentException.class,()->com.lue.erp.warehouse.BinCapacity.requireRoom(db,1,ids.get(0),BigDecimal.valueOf(13)));
             assertThrows(IllegalArgumentException.class,()->racks.capacity(new WarehouseLocationsController.CapacityBatch(1,ids,BigDecimal.TEN,false),admin,request));
         });

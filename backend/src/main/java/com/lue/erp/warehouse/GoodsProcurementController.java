@@ -169,17 +169,146 @@ public class GoodsProcurementController {
         return Map.of("itemId",itemId,"receiptNo",no,"quantity",amount,"locationId",location,"pendingPutaway",pendingPutaway);
     }
 
+    private BigDecimal unplanned(long warehouse,long goods,long from){
+        var pending=db.queryForList("""
+            SELECT pending_putaway_qty FROM warehouse_goods_location_balances
+            WHERE warehouse_id=? AND warehouse_goods_id=? AND location_id=? FOR UPDATE
+            """,BigDecimal.class,warehouse,goods,from);
+        if(pending.isEmpty())return ZERO;
+        var reserved=db.queryForList("""
+            SELECT c.planned_qty FROM putaway_plans p JOIN warehouse_location_task_claims c
+              ON c.source_id=p.id AND c.task_type='SPLIT' AND c.status='OPEN'
+            WHERE p.warehouse_id=? AND p.goods_id=? AND p.from_id=? FOR UPDATE
+            """,BigDecimal.class,warehouse,goods,from);
+        return pending.get(0).subtract(reserved.stream().reduce(ZERO,BigDecimal::add));
+    }
+
+    @GetMapping("/split")
+    public ApiResponse<Map<String,Object>> splitList(@RequestParam long warehouseId,@RequestParam long goodsId,
+            @RequestParam long sourceLocationId,@AuthenticationPrincipal AuthUser user){
+        require(user,"warehouse.goods.putaway");
+        return ApiResponse.ok(Map.of("items",db.queryForList("""
+            SELECT c.id,c.planned_qty quantity,l.location_code code,l.location_name address
+            FROM putaway_plans p JOIN warehouse_location_task_claims c ON c.source_id=p.id
+            JOIN warehouse_locations l ON l.id=c.location_id
+            WHERE p.warehouse_id=? AND p.goods_id=? AND p.from_id=? AND c.task_type='SPLIT'
+            AND c.status='OPEN' ORDER BY c.id
+            """,warehouseId,goodsId,sourceLocationId)));
+    }
+
+    @PostMapping("/split") @Transactional(isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    @SuppressWarnings("unchecked")
+    public ApiResponse<Map<String,Object>> split(@RequestBody Map<String,Object> body,@AuthenticationPrincipal AuthUser user){
+        require(user,"warehouse.goods.putaway");
+        long wh=id(body,"warehouseId"),goods=id(body,"goodsId"),from=id(body,"sourceLocationId");
+        lockGood(goods);
+        checkLocation(wh,from,true);
+        var existing=db.queryForList("SELECT id,warehouse_id,goods_id,from_id FROM putaway_plans WHERE request_key=?",key(body));
+        if(!existing.isEmpty()){
+            var p=existing.get(0);
+            if(id(p,"warehouse_id")!=wh||id(p,"goods_id")!=goods||id(p,"from_id")!=from)
+                throw new IllegalArgumentException("重复请求与原任务不符");
+            return splitList(wh,goods,from,user);
+        }
+        var pending=unplanned(wh,goods,from);
+        if(pending.signum()<=0)throw new IllegalArgumentException("没有可分配的待上架数量，请刷新");
+        var suggestion=WarehouseLocationsController.suggest(db,wh,goods,pending);
+        var lines=(List<Map<String,Object>>)suggestion.get("lines");
+        if(lines.isEmpty())throw new IllegalArgumentException("没有可用容量，请设置库位容量或手工上架");
+        db.update("INSERT INTO putaway_plans(request_key,warehouse_id,goods_id,from_id,created_by) VALUES(?,?,?,?,?)",key(body),wh,goods,from,user.id());
+        long plan=lastId();
+        for(var line:lines){
+            long to=id(line,"locationId");
+            var quantity=dec(line.get("quantity"));
+            validateSplitTarget(wh,goods,to);
+            BinCapacity.requireRoom(db,wh,to,quantity);
+            db.update("""
+                INSERT INTO warehouse_location_task_claims(warehouse_id,location_id,task_type,source_type,source_id,planned_qty)
+                VALUES(?,?,'SPLIT','PUTAWAY_PLAN',?,?)
+                """,wh,to,plan,quantity);
+        }
+        return splitList(wh,goods,from,user);
+    }
+
+    private boolean validateSplitTarget(long wh,long goods,long to){
+        var rows=db.queryForList("""
+            SELECT l.location_type FROM warehouse_locations l JOIN warehouses w ON w.id=l.warehouse_id
+            JOIN warehouse_location_nodes v ON v.id=l.level_id JOIN warehouse_location_nodes s ON s.id=v.parent_id
+            JOIN warehouse_location_nodes a ON a.id=s.parent_id JOIN warehouse_goods g ON g.id=?
+            LEFT JOIN goods_code_issues i ON i.goods_id=g.id
+            WHERE l.id=? AND l.warehouse_id=? AND w.status='ACTIVE' AND l.status='ACTIVE'
+            AND l.capacity_qty IS NOT NULL AND ((a.node_code='RC' AND l.location_type='PRIMARY_PICK'
+            AND l.location_code=COALESCE(i.display_code,g.goods_code)
+            AND NOT EXISTS (SELECT 1 FROM warehouse_goods_location_assignments x WHERE x.warehouse_id=w.id
+              AND x.warehouse_goods_id=g.id AND x.is_primary_pick=TRUE AND x.status='ACTIVE' AND x.location_id<>l.id))
+            OR (a.node_code='BH' AND l.location_type='STORAGE')) FOR UPDATE
+            """,String.class,goods,to,wh);
+        if(rows.isEmpty()||!db.queryForList("""
+            SELECT id FROM warehouse_goods_location_assignments WHERE location_id=? AND status='ACTIVE'
+            AND warehouse_goods_id<>? FOR UPDATE
+            """,to,goods).isEmpty()||!db.queryForList("""
+            SELECT id FROM warehouse_goods_location_balances WHERE location_id=? AND (abnormal_qty<>0 OR available_qty<0
+            OR (warehouse_goods_id<>? AND (available_qty<>0 OR locked_qty<>0 OR pending_putaway_qty<>0))) FOR UPDATE
+            """,to,goods).isEmpty()||!db.queryForList("""
+            SELECT id FROM warehouse_location_task_claims WHERE location_id=? AND status='OPEN' FOR UPDATE
+            """,to).isEmpty())throw new IllegalArgumentException("目标库位状态已变化，请重新分箱");
+        return "PRIMARY_PICK".equals(rows.get(0));
+    }
+
+    @PostMapping("/split/{lineId}/{action}") @Transactional(isolation=org.springframework.transaction.annotation.Isolation.READ_COMMITTED)
+    public ApiResponse<Map<String,Object>> closeSplit(@PathVariable long lineId,@PathVariable String action,
+            @RequestBody Map<String,Object> body,@AuthenticationPrincipal AuthUser user){
+        require(user,"warehouse.goods.putaway");
+        if(!Set.of("confirm","cancel").contains(action))throw new IllegalArgumentException("未知操作");
+        boolean confirm="confirm".equals(action);
+        var tasks=db.queryForList("""
+            SELECT c.status,c.location_id,c.planned_qty,c.warehouse_id,p.goods_id,p.from_id,l.scan_code,l.location_code
+            FROM warehouse_location_task_claims c JOIN putaway_plans p ON p.id=c.source_id
+            JOIN warehouse_locations l ON l.id=c.location_id
+            WHERE c.id=? AND c.task_type='SPLIT' FOR UPDATE
+            """,lineId);
+        if(tasks.isEmpty())throw new IllegalArgumentException("分箱任务不存在");
+        var line=tasks.get(0);
+        String status=confirm?"DONE":"CANCELLED";
+        if(status.equals(line.get("status")))return ApiResponse.ok(Map.of("status",status));
+        if(!"OPEN".equals(line.get("status")))throw new IllegalArgumentException("该分箱任务已关闭");
+        if(confirm && !Boolean.TRUE.equals(body.get("manual"))){
+            var expected=line.get("scan_code")==null?line.get("location_code"):line.get("scan_code");
+            if(!expected.equals(Objects.toString(body.get("scan"),"").trim()))throw new IllegalArgumentException("请扫描目标库位的扫码编码");
+        }
+        db.update("UPDATE warehouse_location_task_claims SET status=?,closed_by=?,closed_at=NOW() WHERE id=?",status,user.id(),lineId);
+        if(confirm){
+            long wh=id(line,"warehouse_id"),goods=id(line,"goods_id"),to=id(line,"location_id"),from=id(line,"from_id");
+            lockGood(goods);
+            boolean primary=validateSplitTarget(wh,goods,to);
+            var result=postPutaway(wh,goods,from,to,dec(line.get("planned_qty")),user,true);
+            if(primary)db.update("UPDATE warehouse_goods_location_assignments SET is_primary_pick=TRUE WHERE location_id=? AND warehouse_goods_id=? AND status='ACTIVE'",to,goods);
+            db.update("UPDATE warehouse_location_task_claims SET stock_document_id=? WHERE id=?",result.get("documentId"),lineId);
+        }
+        return ApiResponse.ok(Map.of("status",status));
+    }
+
     @PostMapping("/putaway") @Transactional
     public ApiResponse<Map<String,Object>> putaway(@RequestBody Map<String,Object> body,@AuthenticationPrincipal AuthUser user) {
         require(user,"warehouse.goods.putaway");Map<String,Object> prior=begin("PUTAWAY",body,user);if(prior!=null)return ApiResponse.ok(prior);
         long warehouse=id(body,"warehouseId"),goods=id(body,"goodsId"),from=id(body,"sourceLocationId"),to=id(body,"targetLocationId");BigDecimal amount=qty(body,"quantity",true);
-        if(from==to)throw new IllegalArgumentException("来源和目标库位不能相同");checkLocation(warehouse,from,true);lockGood(goods);boolean bindingCreated=checkPutawayTarget(warehouse,to,goods,user);
+        var result=postPutaway(warehouse,goods,from,to,amount,user,false);
+        finish("PUTAWAY",body,id(result,"documentId"),result);
+        return ApiResponse.ok(result);
+    }
+
+    private Map<String,Object> postPutaway(long warehouse,long goods,long from,long to,BigDecimal amount,AuthUser user,boolean split){
+        if(from==to)throw new IllegalArgumentException("来源和目标库位不能相同");
+        checkLocation(warehouse,from,true);
+        lockGood(goods);
+        if(unplanned(warehouse,goods,from).compareTo(amount)<0)throw new IllegalArgumentException("未预留的待上架数量不足，请核对分箱任务");
+        boolean bindingCreated=checkPutawayTarget(warehouse,to,goods,user,split);
         lockCost(warehouse,goods);Map<String,Object> c=cost(warehouse,goods);BigDecimal unit=dec(c.get("average_unit_cost")),value=amount.multiply(unit).setScale(4,RoundingMode.HALF_UP);
         long doc=document("PUTAWAY",warehouse,goods,null,from,to,amount,unit,value,user.id());
         if(bindingCreated)receivingAudit(user,"warehouse.putaway.location.bind","warehouse_goods_location_assignment",Objects.requireNonNull(db.queryForObject("SELECT id FROM warehouse_goods_location_assignments WHERE warehouse_id=? AND warehouse_goods_id=? AND location_id=? AND status='ACTIVE'",Long.class,warehouse,goods,to)),Map.of("documentId",doc,"warehouseId",warehouse,"goodsId",goods,"locationId",to));
         change(doc,warehouse,goods,from,"PUTAWAY_OUT",ZERO,amount.negate(),unit,value.negate(),user.id());
         change(doc,warehouse,goods,to,"PUTAWAY_IN",amount,ZERO,unit,value,user.id());
-        Map<String,Object> result=Map.of("documentId",doc,"bindingCreated",bindingCreated,"targetLocationId",to);finish("PUTAWAY",body,doc,result);return ApiResponse.ok(result);
+        return Map.of("documentId",doc,"bindingCreated",bindingCreated,"targetLocationId",to);
     }
 
     @PostMapping("/moves") @Transactional
@@ -231,7 +360,7 @@ public class GoodsProcurementController {
     }
 
     /** A newly selected empty putaway bin becomes a normal, non-primary binding in this transaction. */
-    private boolean checkPutawayTarget(long warehouse,long location,long goods,AuthUser user){
+    private boolean checkPutawayTarget(long warehouse,long location,long goods,AuthUser user,boolean split){
         List<String> types=db.query("SELECT l.location_type FROM warehouse_locations l JOIN warehouses w ON w.id=l.warehouse_id WHERE l.warehouse_id=? AND l.id=? AND l.status='ACTIVE' AND w.status='ACTIVE' FOR UPDATE",(rs,n)->rs.getString(1),warehouse,location);
         if(types.isEmpty())throw new IllegalArgumentException("目标库位不存在、已停用或不属于当前启用仓库");
         if(!Set.of("STORAGE","PRIMARY_PICK","TEMPORARY").contains(types.get(0)))throw new IllegalArgumentException("上架目标必须是正式存储、主拣货或暂存位");
@@ -244,7 +373,7 @@ public class GoodsProcurementController {
         }
 
         Long occupied=db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_balances WHERE warehouse_id=? AND location_id=? AND (available_qty<>0 OR locked_qty<>0 OR pending_putaway_qty<>0 OR abnormal_qty<>0)",Long.class,warehouse,location);
-        if(occupied!=null&&occupied>0)throw new IllegalArgumentException("空闲目标库位已有库存，请选择其他库位");
+        if(!split&&occupied!=null&&occupied>0)throw new IllegalArgumentException("空闲目标库位已有库存，请选择其他库位");
         Long tasks=db.queryForObject("SELECT COUNT(*) FROM warehouse_location_task_claims WHERE warehouse_id=? AND location_id=? AND status='OPEN'",Long.class,warehouse,location);
         if(tasks!=null&&tasks>0)throw new IllegalArgumentException("目标库位有未完成占用任务，请选择其他库位");
 

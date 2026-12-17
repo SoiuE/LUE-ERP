@@ -51,15 +51,29 @@
       <el-table-column v-if="shown('待上架')" label="待上架" :width="width('待上架', 105)"><template #default="s">{{ qty(s.row,'pendingPutawayQty') }}</template></el-table-column>
       <el-table-column v-if="shown('异常')" label="异常" :width="width('异常', 105)"><template #default="s">{{ qty(s.row,'abnormalQty') }}</template></el-table-column>
       <el-table-column v-if="shown('历史未定位')" label="历史未定位" :width="width('历史未定位', 130)"><template #default="s">{{ qty(s.row,'historicalUnlocatedQty') }}</template></el-table-column>
-    </WarehouseTable><h3>库位余额明细</h3><WarehouseTable name="details" :user-id="props.user?.id" :data="details" :loading="loading" empty="尚无 V2 库位余额记录"
-      identity="货品" :columns="['参考图', '货品', '库位 / 历史未定位', '可用', '锁定', '待上架', '异常', '更新时间']"
+    </WarehouseTable><template v-if="goodsId && areas.length"><h3>分区合计</h3>
+      <el-table :data="areas" size="small" stripe>
+        <el-table-column prop="areaName" label="区域"/>
+        <el-table-column prop="physicalQty" label="实物合计"/>
+        <el-table-column prop="pickQty" label="可拣"/>
+        <el-table-column prop="lockedQty" label="锁定"/>
+        <el-table-column prop="pendingQty" label="待上架"/>
+        <el-table-column prop="abnormalQty" label="异常"/>
+      </el-table>
+    </template><h3>库位余额明细</h3><WarehouseTable name="details" :user-id="props.user?.id" :data="details" :loading="loading" empty="尚无 V2 库位余额记录"
+      identity="货品" :columns="['参考图', '货品', '库位 / 历史未定位', '区域', '可用', '锁定', '待上架', '异常', '更新时间']"
       v-slot="{ shown, width, pin }">
       <el-table-column v-if="shown('参考图')" label="参考图" :width="width('参考图', 76)"><template #default="{row}"><ProductReferenceImage :reference="goodsImages.get(Number(row.warehouseGoodsId))" :label="String(row.goodsCode)" /></template></el-table-column>
       <el-table-column v-if="shown('货品')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品" :min-width="width('货品', 145)"><template #default="{row}"><el-button link type="primary" @click="inspectBalance(row)">{{ row.goodsCode }}</el-button></template></el-table-column>
       <el-table-column v-if="shown('库位 / 历史未定位')" label="库位 / 历史未定位" :min-width="width('库位 / 历史未定位', 300)"><template #default="{row}"><LocationDisplay :location="row"/></template></el-table-column>
       <el-table-column v-if="shown('可用')" label="可用" :width="width('可用', 105)"><template #default="s">{{ s.row.availableQty }}</template></el-table-column>
       <el-table-column v-if="shown('锁定')" prop="lockedQty" label="锁定" :width="width('锁定', 105)"/>
-      <el-table-column v-if="shown('待上架')" prop="pendingPutawayQty" label="待上架" :width="width('待上架', 105)"/>
+      <el-table-column v-if="shown('区域')" prop="areaName" label="区域" :width="width('区域',140)"/>
+      <el-table-column v-if="shown('待上架')" label="待上架" :min-width="155">
+        <template #default="{row}">{{ row.pendingPutawayQty }}
+          <SplitPutaway v-if="warehouseId && row.locationType==='PENDING_PUTAWAY' && Number(row.pendingPutawayQty)>0 && props.user?.permissions.includes('warehouse.goods.putaway')" :key="warehouseId+'-'+row.id" :warehouse-id="warehouseId" :row="row" @changed="loadStock"/>
+        </template>
+      </el-table-column>
       <el-table-column v-if="shown('异常')" prop="abnormalQty" label="异常" :width="width('异常', 105)"/>
       <el-table-column v-if="shown('更新时间')" prop="updatedAt" label="更新时间" :min-width="width('更新时间', 180)"/>
     </WarehouseTable></el-tab-pane>
@@ -72,6 +86,7 @@
   </section>
 </template>
 <script setup lang="ts">
+import SplitPutaway from '../components/SplitPutaway.vue'
 import CapacityPlanner from '../components/CapacityPlanner.vue'
 import RackPlanner from '../components/RackPlanner.vue'
 import WarehouseDetail from '../components/WarehouseDetail.vue'
@@ -146,7 +161,9 @@ useWarehouseRefresh(async()=>{
 })
 async function refresh(){if(!warehouseId.value)return;loading.value=true;try{const wh=warehouseId.value;[nodes.value,locations.value,allLocations.value,assignments.value]=await Promise.all([api<{nodes:Node[]}>(`/api/warehouse-locations/nodes?warehouseId=${wh}`).then(x=>x.nodes),api<{locations:Location[]}>(`/api/warehouse-locations?warehouseId=${wh}${goodsId.value?`&goodsId=${goodsId.value}`:''}${locationQuery.value?`&q=${encodeURIComponent(locationQuery.value)}`:''}`).then(x=>x.locations),api<{locations:Location[]}>(`/api/warehouse-locations?warehouseId=${wh}`).then(x=>x.locations),canViewLocations.value?api<{assignments:Assignment[]}>(`/api/warehouse-locations/assignments?warehouseId=${wh}${goodsId.value?`&goodsId=${goodsId.value}`:''}`).then(x=>x.assignments):Promise.resolve([] as Assignment[])]);if(locationId.value&&!allLocations.value.some(x=>x.id===locationId.value))locationId.value=undefined;if(canViewStock.value)await loadStock()}catch(e){error(e)}finally{loading.value=false}}
 async function loadLocations(){if(!warehouseId.value)return;try{locations.value=(await api<{locations:Location[]}>(`/api/warehouse-locations?warehouseId=${warehouseId.value}${goodsId.value?`&goodsId=${goodsId.value}`:''}${locationQuery.value?`&q=${encodeURIComponent(locationQuery.value)}`:''}`)).locations}catch(e){error(e)}}
-async function loadStock(){if(!warehouseId.value||!canViewStock.value)return;const q=new URLSearchParams({warehouseId:String(warehouseId.value)});if(goodsId.value)q.set('goodsId',String(goodsId.value));if(locationId.value)q.set('locationId',String(locationId.value));try{const [s,d]=await Promise.all([api<{items:Summary[]}>(`/api/warehouse-locations/stock-summary?${q}`),api<{items:Record<string,unknown>[]}>(`/api/warehouse-locations/stock-details?${q}`)]);summaries.value=s.items;details.value=d.items}catch(e){error(e)}}
+const areas=ref<Record<string,unknown>[]>([])
+let stockVersion=0
+async function loadStock(){const version=++stockVersion;areas.value=[];if(!warehouseId.value||!canViewStock.value)return;const q=new URLSearchParams({warehouseId:String(warehouseId.value)});if(goodsId.value)q.set('goodsId',String(goodsId.value));if(locationId.value)q.set('locationId',String(locationId.value));try{const [s,d]=await Promise.all([api<{items:Summary[]}>(`/api/warehouse-locations/stock-summary?${q}`),api<{items:Record<string,unknown>[];areas:Record<string,unknown>[]}>(`/api/warehouse-locations/stock-details?${q}`)]);if(version!==stockVersion)return;areas.value=d.areas;summaries.value=s.items;details.value=d.items}catch(e){error(e)}}
 function openNode(){Object.assign(nodeForm,{nodeKind:'AREA',parentId:undefined,nodeCode:'',nodeName:''});nodeDialog.value=true}
 const sameScan=ref(true)
 function openLocation(row?:Location){sameScan.value=!row?.scanCode || row.scanCode===row.locationCode;editingLocationId.value=row?.id;Object.assign(locationForm,{levelId:row?.levelId,locationCode:row?.locationCode||'',slotCode:row?.slotCode||'',locationName:row?.locationName||'',scanCode:row?.scanCode||'',locationType:row?.locationType||'STORAGE',note:row?.note||''});locationDialog.value=true}
