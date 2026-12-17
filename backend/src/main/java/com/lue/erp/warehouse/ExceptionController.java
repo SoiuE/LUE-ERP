@@ -10,7 +10,7 @@ import org.springframework.web.bind.annotation.*;
 import java.math.*;
 import java.util.*;
 
-@RestController
+@RestController("warehouseExceptionController")
 @RequestMapping("/api/warehouse-exceptions")
 public class ExceptionController {
     private final JdbcTemplate db;
