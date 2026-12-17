@@ -43,7 +43,7 @@
       <el-table-column v-if="shown('状态')" label="状态" :width="width('状态', 100)"><template #default="s">{{ s.row.status==='ACTIVE'?'启用':'停用' }}</template></el-table-column>
       <el-table-column v-if="canManage && shown('操作')" :fixed="pin ? 'right' : false" label="操作" :width="width('操作', 100)"><template #default="s"><el-button v-if="s.row.status==='ACTIVE'" link type="warning" @click="unbind(s.row)">解绑</el-button></template></el-table-column>
     </WarehouseTable></el-tab-pane>
-      <el-tab-pane label="库存分布" name="stock" v-if="canViewStock"><el-alert type="info" :closable="false" show-icon title="汇总 V2 库位余额与仓级待处理量；未建账的货品不会用 V1 SKU 库存填充。历史未知位置只显示“历史未定位”。"/><h3>仓库货品汇总</h3><WarehouseTable name="summaries" :user-id="props.user?.id" :data="summaries" :loading="loading" empty="暂无仓库货品"
+      <el-tab-pane label="库存分布" name="stock" v-if="canViewStock"><el-alert type="info" :closable="false" show-icon title="汇总 V2 库位余额与仓级待处理量；未建账的货品不会用 V1 SKU 库存填充。历史未知位置只显示“历史未定位”。"/><ExceptionDesk style="margin-top:12px" :warehouse-id="warehouseId" :manage="!!props.user?.permissions.includes('warehouse.exceptions.process')" :outbound="!!props.user?.permissions.includes('warehouse.goods.outbound')" @changed="loadStock"/><h3>仓库货品汇总</h3><WarehouseTable name="summaries" :user-id="props.user?.id" :data="summaries" :loading="loading" empty="暂无仓库货品"
       identity="货品编码" :columns="['参考图', '货品编码', '名称', '建账状态', '可用', '锁定', '仓级待入', '仓级待出', '待上架', '异常', '历史未定位']"
       v-slot="{ shown, width, pin }">
       <el-table-column v-if="shown('参考图')" label="参考图" :width="width('参考图', 76)"><template #default="{row}"><ProductReferenceImage :reference="goodsImages.get(row.warehouseGoodsId)" :label="row.goodsCode" /></template></el-table-column>
@@ -94,6 +94,7 @@
 </template>
 <script setup lang="ts">
 import {zones,zoneUsage} from '../utils/zones'
+import ExceptionDesk from '../components/ExceptionDesk.vue'
 import SplitPutaway from '../components/SplitPutaway.vue'
 import CapacityPlanner from '../components/CapacityPlanner.vue'
 import ReserveShelf from '../components/ReserveShelf.vue'
