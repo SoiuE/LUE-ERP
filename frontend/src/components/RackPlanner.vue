@@ -7,6 +7,7 @@
       <el-form-item :label="form.area==='RC'?'货品品类代码':'箱号前缀'"><el-input v-model.trim="form.category" maxlength="16"/></el-form-item>
       <el-form-item label="起始号"><el-input-number v-model="form.start" :min="1" :precision="0" controls-position="right"/></el-form-item>
       <el-form-item label="结束号"><el-input-number v-model="form.end" :min="1" :precision="0" controls-position="right"/></el-form-item>
+      <el-form-item label="新库位容量（选填）"><el-input-number v-model="form.capacity" :min="0.0001" :precision="4" :controls="false" placeholder="留空不限制"/></el-form-item>
       <el-form-item label="层数"><el-input-number v-model="count" :min="1" :max="100" :precision="0" controls-position="right" @change="resize"/></el-form-item>
       <el-form-item label="统一格数"><el-input-number v-model="uniform" :min="1" :max="500" :precision="0" controls-position="right"/></el-form-item>
       <el-form-item label="批量设置"><el-button @click="form.widths.fill(uniform)">应用到每层</el-button></el-form-item>
@@ -18,7 +19,7 @@
         <el-input-number v-model="form.widths[i]" size="small" :min="1" :max="500" :precision="0" controls-position="right"/>
       </label>
     </div>
-    <p>第 1 层为底层，共 {{capacity}} 格。只建空位，跳过已建和冲突格，后续编号不前移。每次最多 1000 格。</p>
+    <p>第 1 层为底层，共 {{capacity}} 格。仅对新建空位设置容量，跳过已建和冲突格，后续编号不前移。每次最多 1000 格。</p>
     <template v-if="result">
       <el-alert v-if="result.remaining" type="warning" :closable="false">
         还有 {{result.remaining}} 个编号未安排，下一架从 {{result.next}} 开始。
@@ -54,8 +55,8 @@ type Cell={code:string;address:string;level:number;slot:number;state:string}
 type Result={cells:Cell[];added:number;next:number;remaining:number}
 const props=defineProps<{warehouseId?:number}>()
 const emit=defineEmits<{changed:[]}>()
-const zones={RC:'日常存放区',BH:'备货区',TT:'淘汰品区',PT:'平台退回区',CC:'采购残次区',TG:'待退供应商区'}
-const form=reactive({area:'RC',shelf:'TZ-A',category:'TZ',start:1,end:50,widths:[10,10,10,10,10],topDown:false,rightFirst:false})
+import {zones} from '../utils/zones'
+const form=reactive({area:'RC',shelf:'TZ-A',category:'TZ',start:1,end:50,widths:[10,10,10,10,10],topDown:false,rightFirst:false,capacity:undefined as number|undefined})
 const count=ref(5),uniform=ref(10),busy=ref(false),open=ref(false),full=ref(false)
 const result=ref<Result>(),selected=ref<Cell[]>([])
 const payload=computed(()=>JSON.stringify({...form,warehouseId:props.warehouseId}))

@@ -137,7 +137,10 @@ class WarehouseGoodsAcceptanceTest {
         assertEquals(50,db.queryForObject("SELECT COUNT(*) FROM warehouse_locations WHERE scan_code=location_code",Integer.class));
         long level=db.queryForObject("SELECT level_id FROM warehouse_locations WHERE location_code='TZ-0017'",Long.class);
         var manual=new HashMap<String,Object>(Map.of("warehouseId",1,"levelId",level,"locationCode","BOX-A","slotCode","99","locationType","STORAGE","scanCode","  "));
+        assertThrows(IllegalArgumentException.class,()->racks.createLocation(manual,admin,request));
+        manual.remove("locationType");
         long bin=((Number)racks.createLocation(manual,admin,request).data().get("id")).longValue();
+        assertEquals("PRIMARY_PICK",db.queryForObject("SELECT location_type FROM warehouse_locations WHERE id=?",String.class,bin));
         String scan="SELECT scan_code FROM warehouse_locations WHERE id=?";
         assertEquals("BOX-A",db.queryForObject(scan,String.class,bin));
         manual.put("scanCode","Custom-13");
@@ -181,8 +184,19 @@ class WarehouseGoodsAcceptanceTest {
             assertEquals(List.of(12,50,18),lines.stream().map(x->((BigDecimal)((Map<?,?>)x).get("quantity")).intValueExact()).toList());
             assertTrue(lines.get(1).toString().contains("BH-TZ-0002"));
             var proc=new com.lue.erp.warehouse.GoodsProcurementController(db,context.getBean(AuthService.class),new ObjectMapper());
-            db.update("INSERT INTO warehouse_locations(warehouse_id,level_id,location_code,slot_code,location_type,created_by) SELECT 1,level_id,'PENDING-15','P15','PENDING_PUTAWAY',1 FROM warehouse_locations WHERE id=?",ids.get(0));
-            long from=db.queryForObject("SELECT id FROM warehouse_locations WHERE location_code='PENDING-15'",Long.class);
+            for(String zone:List.of("DS","BC"))
+                racks.rackPlan(new RackPlan(1,zone,"A","BIN",1,1,List.of(1),false,false,BigDecimal.valueOf(100)),true,admin,request);
+            assertEquals(100,db.queryForObject("SELECT capacity_qty FROM warehouse_locations WHERE location_code='DS-BIN-0001'",Integer.class));
+            long quarantine=db.queryForObject("SELECT id FROM warehouse_locations WHERE location_code='TT-TZ-0001'",Long.class);
+            db.update("UPDATE warehouse_locations SET location_type='STORAGE' WHERE id=?",quarantine);
+            assertEquals("REVIEW",db.queryForObject("SELECT bin_use FROM warehouse_location_policy WHERE id=?",String.class,quarantine));
+            assertThrows(IllegalArgumentException.class,()->racks.assign(Map.of("warehouseId",1,"locationId",quarantine,"warehouseGoodsId",good),admin,request));
+            var options=(List<?>)proc.receiptLocations(1,admin).data().get("items");
+            assertFalse(options.toString().contains("TT-TZ-0001"));
+            assertFalse(options.toString().contains("BC-BIN-0001"));
+            assertTrue(options.toString().contains("DS-BIN-0001"));
+            assertThrows(IllegalArgumentException.class,()->new com.lue.erp.warehouse.GoodsStockService(db).outbound(1,good,quarantine,BigDecimal.ONE,1,"test",null,null,false));
+            long from=db.queryForObject("SELECT id FROM warehouse_locations WHERE location_code='DS-BIN-0001'",Long.class);
             db.update("INSERT INTO warehouse_goods_location_balances(warehouse_id,warehouse_goods_id,location_id,position_status,pending_putaway_qty) VALUES(1,?,?,'LOCATED',80)",good,from);
             db.update("INSERT INTO warehouse_goods_costs(warehouse_id,warehouse_goods_id,quantity,total_cost,average_unit_cost,cost_status) VALUES(1,?,118,118,1,'ACTUAL')",good);
             Map<String,Object> payload=Map.of("warehouseId",1,"goodsId",good,"sourceLocationId",from,"idempotencyKey","t15");
@@ -203,6 +217,15 @@ class WarehouseGoodsAcceptanceTest {
             assertEquals(100,db.queryForObject("SELECT SUM(available_qty) FROM warehouse_goods_location_balances WHERE warehouse_goods_id=?",Integer.class,good));
             assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_assignments WHERE warehouse_goods_id=? AND is_primary_pick=TRUE",Integer.class,good));
             assertThrows(IllegalArgumentException.class,()->com.lue.erp.warehouse.BinCapacity.requireRoom(db,1,ids.get(2),BigDecimal.ONE));
+            var bins=(List<?>)racks.locations(1L,good,null,null,admin).data().get("locations");
+            assertEquals(2,bins.size());
+            assertTrue(bins.toString().contains("assignedCodes=TZ-0017"));
+            assertTrue(bins.toString().contains("physicalQty=50"));
+            assertThrows(IllegalArgumentException.class,()->racks.assign(Map.of("warehouseId",1,"locationId",ids.get(1),"warehouseGoodsId",goods("another")),admin,request));
+            db.update("INSERT INTO warehouse_goods_location_balances(warehouse_id,warehouse_goods_id,location_id,position_status,available_qty) VALUES(1,?,?,'LOCATED',7)",good,quarantine);
+            var summary=(List<?>)racks.stockSummary(1L,good,null,admin).data().get("items");
+            assertEquals(100,((Number)((Map<?,?>)summary.get(0)).get("availableQty")).intValue());
+            db.update("DELETE FROM warehouse_goods_location_balances WHERE warehouse_goods_id=? AND location_id=?",good,quarantine);
             var areas=(List<?>)racks.stockDetails(1,good,null,admin).data().get("areas");
             assertEquals(118,areas.stream().mapToInt(x->((Number)((Map<?,?>)x).get("physicalQty")).intValue()).sum());
             assertEquals(100,areas.stream().mapToInt(x->((Number)((Map<?,?>)x).get("pickQty")).intValue()).sum());

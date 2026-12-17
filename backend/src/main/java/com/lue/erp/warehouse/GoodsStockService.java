@@ -16,8 +16,8 @@ public class GoodsStockService {
     public Outbound outbound(long warehouse,long goods,long location,BigDecimal qty,long operator,
             String reason,Long dispatchId,Long documentItemId,boolean allowShortage){
         if(qty.signum()<=0||qty.scale()>4)throw new IllegalArgumentException("出库数量必须是最多四位小数的正数");
-        String locationType=db.query("SELECT location_type FROM warehouse_locations WHERE warehouse_id=? AND id=? AND status='ACTIVE'",r->r.next()?r.getString(1):null,warehouse,location);
-        if(locationType==null||!java.util.Set.of("STORAGE","PRIMARY_PICK","TEMPORARY").contains(locationType))throw new IllegalArgumentException("来源必须是启用的正式库位");
+        String locationType=db.query("SELECT location_type FROM warehouse_location_policy WHERE warehouse_id=? AND id=? AND status='ACTIVE' AND bin_use='GOODS' FOR UPDATE",r->r.next()?r.getString(1):null,warehouse,location);
+        if(locationType==null||!java.util.Set.of("STORAGE","PRIMARY_PICK").contains(locationType))throw new IllegalArgumentException("来源必须是启用的正式库位");
         db.update("INSERT IGNORE INTO warehouse_goods_costs(warehouse_id,warehouse_goods_id) VALUES (?,?)",warehouse,goods);
         Map<String,Object> cost=db.queryForMap("SELECT quantity,total_cost,average_unit_cost,cost_status FROM warehouse_goods_costs WHERE warehouse_id=? AND warehouse_goods_id=? FOR UPDATE",warehouse,goods);
         if(!"ACTUAL".equals(cost.get("cost_status")))throw new IllegalArgumentException("货品历史成本未确认");
