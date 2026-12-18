@@ -551,12 +551,22 @@ class WarehouseGoodsAcceptanceTest {
             var row=items(desk.list("1234567","DRAFT",1,admin).data(),"items").get(0);
             long id=((Number)row.get("id")).longValue();
             var cat=db.queryForObject("SELECT id FROM goods_categories WHERE code='TZ'",Long.class);
-            var submit=new SelectionController.Draft(0,"贴纸","Stickers",cat,"500 贴",new BigDecimal("2.25"),"","SUBMIT");
-            assertThrows(IllegalArgumentException.class,()->desk.save(id,new SelectionController.Draft(0,"","",null,"",null,"","SUBMIT"),admin));
+            db.update("INSERT INTO image_assets(source_type,object_key,created_by) VALUES('UPLOAD','test40',1)");
+            long asset=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+            var specs=List.of(new SelectionController.Spec("1Roll",BigDecimal.ONE),new SelectionController.Spec("2Rolls",BigDecimal.valueOf(2)));
+            var submit=new SelectionController.Draft(0,"贴纸","Stickers",cat,"500 贴",new BigDecimal("2.25"),"","SUBMIT",
+                specs,List.of(1L,2L),List.of(new SelectionController.Photo(asset,"REFERENCE")));
+            assertThrows(IllegalArgumentException.class,()->desk.save(id,new SelectionController.Draft(0,"","",cat,"",null,"","SAVE",
+                List.of(specs.get(0),new SelectionController.Spec("1ROLL",BigDecimal.ONE)),null,null),admin));
+            assertThrows(IllegalArgumentException.class,()->desk.save(id,new SelectionController.Draft(0,"","",null,"",null,"","SUBMIT",null,null,null),admin));
             desk.save(id,submit,admin);
+            var saved=desk.details(id,admin).data();
+            assertEquals(2,((List<?>)saved.get("shops")).size());
+            assertEquals(1,items(saved,"photos").size());
+            assertEquals(0,new BigDecimal("4.50").compareTo((BigDecimal)items(saved,"specs").get(1).get("cost")));
             assertThrows(IllegalArgumentException.class,()->desk.save(id,submit,admin));
             assertEquals(1L,desk.list(row.get("code").toString(),"READY",1,admin).data().get("total"));
-            desk.save(id,new SelectionController.Draft(1,null,null,null,null,null,null,"WITHDRAW"),admin);
+            desk.save(id,new SelectionController.Draft(1,null,null,null,null,null,null,"WITHDRAW",null,null,null),admin);
             assertEquals(2L,desk.list("","DRAFT",1,admin).data().get("total"));
             assertEquals(before,db.queryForObject("SELECT COUNT(*) FROM goods_code_issues",Long.class));
         });

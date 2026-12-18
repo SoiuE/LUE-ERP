@@ -35,7 +35,7 @@ public class SelectionController {
             "WHERE (?='' OR c.status=?) AND LOCATE(?,CONCAT_WS(' ', "+XP+",c.title,c.english_title,c.specification,c.source_url,c.source_key,g.name,u.display_name))>0";
         long total=db.queryForObject("SELECT COUNT(*)"+from,Long.class,status,status,q.trim());
         var items=db.queryForList("SELECT "+XP+" code,c.id,c.title,c.english_title englishTitle,c.source_url url,c.source_key sourceKey,"+
-            "c.category_id categoryId,g.name category,c.specification,c.purchase_price price,c.notes,c.status,c.revision,u.display_name owner,c.updated_at updatedAt"+
+            "c.category_id categoryId,g.name category,c.specification,c.purchase_price price,c.notes,c.status,c.revision,(SELECT COUNT(*) FROM selection_specs sp WHERE sp.candidate_id=c.id) specCount,u.display_name owner,c.updated_at updatedAt"+
             from+" ORDER BY c.id DESC LIMIT 30 OFFSET ?",status,status,q.trim(),(page-1L)*30);
         return ApiResponse.ok(Map.of("items",items,"total",total,"categories",db.queryForList(
             "SELECT id,code,name FROM goods_categories WHERE enabled=TRUE ORDER BY code")));
@@ -90,7 +90,83 @@ public class SelectionController {
     }
     private String code(String key){return db.queryForObject("SELECT "+XP+" FROM selection_candidates c WHERE source_key=? FOR UPDATE",String.class,key);}
 
-    public record Draft(long revision,String title,String englishTitle,Long categoryId,String specification,BigDecimal price,String notes,String action){}
+    public record Spec(String suffix,BigDecimal units){}
+    public record Photo(Long id,String purpose){}
+    public record Draft(long revision,String title,String englishTitle,Long categoryId,String specification,BigDecimal price,String notes,String action,
+                        List<Spec> specs,List<Long> shops,List<Photo> photos){}
+
+    @GetMapping("/{id}") @Transactional(readOnly=true)
+    public ApiResponse<Map<String,Object>> details(@PathVariable long id,@AuthenticationPrincipal AuthUser user){
+        auth.requirePermission(user.id(),"selection.view");
+        var result=db.queryForMap("SELECT revision FROM selection_candidates WHERE id=?",id);
+        result.put("specs",db.queryForList("""
+            SELECT s.suffix,s.units,ROUND(s.units*c.purchase_price,4) cost
+            FROM selection_specs s JOIN selection_candidates c ON c.id=s.candidate_id
+            WHERE s.candidate_id=? ORDER BY s.position_no
+            """,id));
+        if(auth.hasPermission(user.id(),"master.shops.view")){
+            result.put("options",db.queryForList("""
+                SELECT s.id,s.shop_name name,p.prefix,IF(s.status='ACTIVE' AND s.is_deleted=FALSE,1,0) enabled
+                FROM shops s LEFT JOIN shop_sku_prefixes p ON p.shop_id=s.id
+                WHERE (s.status='ACTIVE' AND s.is_deleted=FALSE) OR EXISTS(
+                  SELECT 1 FROM selection_shops a WHERE a.shop_id=s.id AND a.candidate_id=?)
+                ORDER BY s.shop_name,s.id
+                """,id));
+            result.put("shops",db.queryForList("SELECT shop_id FROM selection_shops WHERE candidate_id=?",Long.class,id));
+        }
+        if(auth.hasPermission(user.id(),"menu.images")){
+            result.put("photos",db.queryForList("""
+                SELECT a.id,a.source_type sourceType,a.external_url externalUrl,a.status,i.purpose
+                FROM selection_images i JOIN image_assets a ON a.id=i.asset_id
+                WHERE i.candidate_id=? ORDER BY i.position_no
+                """,id));
+        }
+        return ApiResponse.ok(result);
+    }
+
+    private void detailsForSave(long id,Draft d,AuthUser user,boolean submit){
+        if(d.specs()==null)throw new IllegalArgumentException("请刷新选品中心后重新编辑");
+        if(d.specs().size()>100||submit&&d.specs().isEmpty())throw new IllegalArgumentException("候选规格最多 100 个，提审至少需要一个");
+        Set<String> suffixes=new HashSet<>();
+        for(Spec spec:d.specs()){
+            if(spec==null||!clean(spec.suffix(),32).matches("[A-Za-z0-9]{1,32}")||spec.units()==null||
+               spec.units().signum()<=0||spec.units().scale()>4||spec.units().compareTo(BigDecimal.TEN.pow(14))>=0)
+                throw new IllegalArgumentException("规格后缀限英文字母和数字，消耗数量须为正数且最多四位小数");
+            if(!suffixes.add(spec.suffix().trim().toUpperCase(Locale.ROOT)))throw new IllegalArgumentException("候选规格后缀重复");
+        }
+        if(d.shops()!=null||submit){
+            auth.requirePermission(user.id(),"master.shops.view");
+            if(d.shops()==null||submit&&d.shops().isEmpty()||d.shops().stream().anyMatch(Objects::isNull)||new HashSet<>(d.shops()).size()!=d.shops().size())
+                throw new IllegalArgumentException("提审请选择目标店铺，店铺不能重复");
+            for(Long shop:new TreeSet<>(d.shops()))
+                if(db.queryForList("SELECT id FROM shops WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE FOR UPDATE",shop).isEmpty())
+                    throw new IllegalArgumentException("目标店铺已停用，请移除后重试");
+        }
+        if(d.photos()!=null){
+            auth.requirePermission(user.id(),"menu.images");
+            if(d.photos().size()>20)throw new IllegalArgumentException("每款最多关联 20 张图片");
+            Set<Photo> seen=new HashSet<>();
+            for(Photo photo:d.photos()){
+                if(photo==null||photo.id()==null||!Set.of("REFERENCE","FINAL").contains(Objects.toString(photo.purpose(),""))||!seen.add(photo))
+                    throw new IllegalArgumentException("图片用途无效或同组图片重复");
+                if(db.queryForList("SELECT id FROM image_assets WHERE id=? AND status='ACTIVE' FOR UPDATE",photo.id()).isEmpty())
+                    throw new IllegalArgumentException("图片已停用，请移除后重试");
+            }
+        }else if(submit&&!db.queryForList("SELECT asset_id FROM selection_images WHERE candidate_id=?",id).isEmpty())
+            throw new IllegalArgumentException("请使用具有图片库权限的账号核对素材后提审");
+        db.update("DELETE FROM selection_specs WHERE candidate_id=?",id);
+        int pos=0;
+        for(Spec spec:d.specs())db.update("INSERT INTO selection_specs(candidate_id,position_no,suffix,units) VALUES(?,?,?,?)",id,pos++,spec.suffix().trim(),spec.units());
+        if(d.shops()!=null){
+            db.update("DELETE FROM selection_shops WHERE candidate_id=?",id);
+            for(Long shop:d.shops())db.update("INSERT INTO selection_shops(candidate_id,shop_id) VALUES(?,?)",id,shop);
+        }
+        if(d.photos()!=null){
+            db.update("DELETE FROM selection_images WHERE candidate_id=?",id);
+            pos=0;
+            for(Photo photo:d.photos())db.update("INSERT INTO selection_images(candidate_id,asset_id,purpose,position_no) VALUES(?,?,?,?)",id,photo.id(),photo.purpose(),pos++);
+        }
+    }
     private static String clean(String s,int max){
         String value=Objects.toString(s,"").trim();
         if(value.length()>max)throw new IllegalArgumentException("字段超长，请缩短后保存");
@@ -113,6 +189,9 @@ public class SelectionController {
                 throw new IllegalArgumentException("提交前请填写品类、中英文标题、采购规格和大于零的采购价");
             if(d.categoryId()!=null&&db.queryForList("SELECT id FROM goods_categories WHERE id=? AND enabled=TRUE FOR UPDATE",d.categoryId()).isEmpty())
                 throw new IllegalArgumentException("请选择启用品类");
+            if(db.queryForList("SELECT id FROM selection_candidates WHERE id=? AND revision=? AND status='DRAFT' FOR UPDATE",id,d.revision()).isEmpty())
+                throw new IllegalArgumentException("记录已变化，请刷新后重试");
+            detailsForSave(id,d,user,submit);
             changed=db.update("""
                 UPDATE selection_candidates SET title=?,english_title=?,category_id=?,specification=?,purchase_price=?,notes=?,
                   status=?,updated_by=?,revision=revision+1 WHERE id=? AND revision=? AND status='DRAFT'

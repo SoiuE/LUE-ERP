@@ -26,6 +26,7 @@
       <el-table-column label="品类" prop="category" min-width="110"/>
       <el-table-column label="采购规格" prop="specification" min-width="140" show-overflow-tooltip/>
       <el-table-column label="采购价（元）" min-width="115"><template #default="{row}">{{row.price??'—'}}</template></el-table-column>
+      <el-table-column label="候选规格" width="100"><template #default="{row}">{{row.specCount}} 款</template></el-table-column>
       <el-table-column label="负责人" prop="owner" width="110"/>
       <el-table-column label="状态" width="100"><template #default="{row}">
         <el-tag :type="row.status==='READY'?'warning':'info'">{{row.status==='READY'?'待审核':'草稿'}}</el-tag>
@@ -53,8 +54,9 @@
       <template #footer><el-button @click="importing=false">关闭</el-button>
         <el-button type="primary" :loading="busy" :disabled="!links.trim()" @click="add">查重并录入</el-button></template>
     </el-dialog>
-    <el-drawer v-model="drawer" size="min(600px,96vw)" :title="draft.code+' · 选品资料'" :close-on-click-modal="false">
+    <el-drawer v-model="drawer" size="min(850px,96vw)" :before-close="beforeClose" :title="draft.code+' · 选品资料'" :close-on-click-modal="false">
       <a v-if="draft.url" :href="draft.url" target="_blank" rel="noopener noreferrer">打开采购来源 · {{source(draft)}} ↗</a>
+      <p v-if="draft.status==='READY'&&(!draft.specs?.length||draft.shops?.length===0)" class="hint">待审资料缺少规格或店铺，请先撤回补齐。</p>
       <el-form label-position="top" :disabled="!edit||busy||draft.status==='READY'" style="margin-top:20px">
         <el-form-item label="中文标题"><el-input v-model="draft.title" maxlength="300"/></el-form-item>
         <el-form-item label="英文标题"><el-input v-model="draft.englishTitle" type="textarea" maxlength="500"/></el-form-item>
@@ -63,22 +65,63 @@
         </el-select></el-form-item>
         <el-form-item label="采购规格"><el-input v-model="draft.specification" maxlength="300" placeholder="例如 500 贴 / 卷"/></el-form-item>
         <el-form-item label="采购单价（元）"><el-input-number v-model="draft.price" :precision="4" :min="0" :controls="false"/></el-form-item>
+        <el-divider content-position="left">销售规格与采购成本</el-divider>
+        <div class="variants" v-for="(spec,i) in draft.specs" :key="i">
+          <el-form-item label="规格后缀"><el-input v-model.trim="spec.suffix" placeholder="如 1Roll" maxlength="32"/></el-form-item>
+          <el-form-item label="消耗采购单位"><el-input-number style="width:100%" v-model="spec.units" :min="0.0001" :precision="4" :controls="false"/></el-form-item>
+          <el-form-item label="采购成本（元）"><b>{{cost(draft.price,spec.units)}}</b></el-form-item>
+          <el-button link type="danger" @click="draft.specs.splice(i,1)">移除</el-button>
+        </div>
+        <el-button v-if="writable" :disabled="draft.specs?.length>=100" @click="draft.specs.push({suffix:'',units:1})">＋ 添加销售规格</el-button>
+        <p class="hint">采购成本按采购单价 × 消耗量计算，不含运费和平台费用。后缀限英文字母及数字。</p>
+        <el-form-item v-if="draft.options" label="目标店铺">
+          <el-select v-model="draft.shops" multiple filterable placeholder="选择一个或多个店铺">
+            <el-option v-for="shop in draft.options" :key="shop.id" :value="shop.id" :disabled="!Number(shop.enabled)"
+              :label="shop.name+' · '+(shop.prefix||'前缀待配置')+(Number(shop.enabled)?'':'（已停用）')"/>
+          </el-select>
+        </el-form-item>
+        <p v-else>需要店铺查看权限才能设置目标店铺和提审。</p>
         <el-form-item label="备注"><el-input v-model="draft.notes" type="textarea" :rows="4" maxlength="1000" show-word-limit/></el-form-item>
       </el-form>
+      <el-divider content-position="left">选品素材</el-divider>
+      <template v-if="draft.photos">
+        <p class="hint">共 {{draft.photos.length}} / 20 张。上传后图片立即进入图片库，保存草稿或提交后才关联选品。移除关联保留原图。</p>
+        <div class="photo-grid">
+          <section v-for="kind in kinds" :key="kind.key">
+            <strong>{{kind.label}}</strong>
+            <div class="photo-tools" v-if="writable">
+              <label v-if="user?.permissions.includes('button.images.manage')" class="upload">上传图片
+                <input hidden type="file" multiple accept="image/jpeg,image/png,image/gif" :disabled="busy" @change="upload($event,kind.key)"/>
+              </label>
+              <el-button link type="primary" :disabled="busy" @click="attach(kind.key)">关联图片库 ID</el-button>
+            </div>
+            <div v-for="photo in draft.photos.filter((x:any)=>x.purpose===kind.key)" :key="photo.id" class="tile">
+              <button class="picture" @click="preview=photo"><ImageAssetPicture :asset="photo" thumbnail/></button>
+              #{{photo.id}} {{photo.status==='ACTIVE'?'':'已停用'}}
+              <el-button link type="danger" v-if="writable" :disabled="busy" @click="draft.photos.splice(draft.photos.indexOf(photo),1)">移除</el-button>
+            </div>
+          </section>
+        </div>
+      </template>
+      <p v-else>需要图片库权限才能查看和关联图片。</p>
       <template #footer>
-        <el-button @click="drawer=false">关闭</el-button>
+        <el-button :disabled="busy" @click="drawer=false">关闭</el-button>
         <template v-if="edit && draft.status==='DRAFT'">
           <el-button :disabled="busy" @click="save('SAVE')">保存草稿</el-button>
-          <el-button type="primary" :loading="busy" @click="save('SUBMIT')">保存并提交待审</el-button>
+          <el-button type="primary" :disabled="!draft.options" :loading="busy" @click="save('SUBMIT')">保存并提交待审</el-button>
         </template>
-        <el-button v-else-if="edit" :loading="busy" @click="save('WITHDRAW')">撤回为草稿</el-button>
+        <el-button v-else-if="edit && !busy" :loading="busy" @click="save('WITHDRAW')">撤回为草稿</el-button>
       </template>
     </el-drawer>
+    <el-dialog :model-value="!!preview" title="查看素材" append-to-body width="min(900px,95vw)" @close="preview=null">
+      <ImageAssetPicture v-if="preview" :asset="preview" style="height:68vh"/>
+    </el-dialog>
   </section>
 </template>
 <script setup lang="ts">
 import {computed,onMounted,ref} from 'vue'
-import {ElMessage} from 'element-plus'
+import {ElMessage,ElMessageBox} from 'element-plus'
+import ImageAssetPicture from '../components/ImageAssetPicture.vue'
 import {api,type AuthUser} from '../api'
 const props=defineProps<{user?:AuthUser}>()
 const edit=computed(()=>props.user?.permissions.includes('selection.edit'))
@@ -102,7 +145,54 @@ async function load(n=1){
 function search(){void load(1)}
 onMounted(search)
 function locate(code:string){importing.value=false;q.value=code;status.value='';search()}
-function open(row:any){draft.value={...row};drawer.value=true}
+const kinds=[{key:'REFERENCE',label:'采购参考图'},{key:'FINAL',label:'处理后成图'}]
+const preview=ref<any>()
+const writable=computed(()=>edit.value&&draft.value.status==='DRAFT')
+function beforeClose(done:()=>void){if(!busy.value)done()}
+function cost(price:number,units:number){
+  if(price==null||!units||!Number.isFinite(Number(price))||price>=1e12||units>=1e14)return '—'
+  const scale=(x:number)=>BigInt(Number(x).toFixed(4).replace('.',''))
+  const raw=((scale(price)*scale(units)+5000n)/10000n).toString().padStart(5,'0')
+  return raw.slice(0,-4)+'.'+raw.slice(-4).replace(/0{1,2}$/,'').padEnd(2,'0')
+}
+async function open(row:any){
+  if(busy.value)return
+  busy.value=true
+  try{
+    const detail=await api<any>('/api/selection/'+row.id)
+    if(detail.revision!==row.revision){await load(page.value);return ElMessage.warning('资料已更新，请重新打开')}
+    draft.value={...row,...detail}
+    drawer.value=true
+  }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
+function link(asset:any,purpose:string){
+  if(asset.status!=='ACTIVE')throw Error('图片不可用')
+  if(draft.value.photos.some((x:any)=>x.id===asset.id&&x.purpose===purpose))throw Error('同组已关联该图片')
+  draft.value.photos.push({...asset,purpose})
+}
+async function upload(e:Event,purpose:string){
+  const input=e.target as HTMLInputElement
+  const files=Array.from(input.files||[])
+  input.value=''
+  if(files.length+draft.value.photos.length>20)return ElMessage.warning('每款最多 20 张')
+  busy.value=true
+  try{
+    for(const file of files){
+      const body=new FormData()
+      body.append('file',file)
+      link(await api('/api/images/uploads',{method:'POST',body}),purpose)
+    }
+    ElMessage.success('图片已进库，请保存选品资料')
+  }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
+async function attach(purpose:string){
+  if(draft.value.photos.length>=20)return ElMessage.warning('每款最多 20 张')
+  let id=''
+  try{id=(await ElMessageBox.prompt('请输入图片库资产 ID','关联图片',{inputPattern:/^[1-9][0-9]*$/})).value}catch{return}
+  busy.value=true
+  try{link(await api('/api/images/'+id),purpose)}
+  catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
 async function add(){
   if(busy.value)return
   busy.value=true
@@ -118,7 +208,11 @@ async function save(action:string){
   busy.value=true
   try{
     const {id,revision,title,englishTitle,categoryId,specification,price,notes}=draft.value
-    await api('/api/selection/'+id,{method:'POST',body:JSON.stringify({revision,title,englishTitle,categoryId,specification,price,notes,action})})
+    const specs=draft.value.specs.map((s:any)=>({suffix:s.suffix,units:s.units}))
+    const shops=draft.value.shops
+    const photos=draft.value.photos?.map((x:any)=>({id:x.id,purpose:x.purpose}))
+    const body=JSON.stringify({revision,title,englishTitle,categoryId,specification,price,notes,action,specs,shops,photos})
+    await api('/api/selection/'+id,{method:'POST',body})
     drawer.value=false
     ElMessage.success(action==='SUBMIT'?'已提交待审':action==='SAVE'?'草稿已保存':'已撤回')
     await load(page.value)
@@ -129,4 +223,13 @@ async function save(action:string){
 a{color:var(--el-color-primary);text-decoration:none;font-size:13px}
 .en{color:var(--el-text-color-secondary);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .el-pagination{margin-top:16px;justify-content:flex-end}
+.variants{display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:12px;align-items:center}
+.hint{font-size:13px;color:var(--el-text-color-secondary)}
+.photo-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.photo-grid section{padding:14px;background:#f5f7fa;border-radius:10px}
+.photo-tools{display:flex;gap:14px;margin:12px 0;flex-wrap:wrap}
+.upload{cursor:pointer;color:var(--el-color-primary);font-size:14px}
+.tile{display:inline-block;width:145px;margin:8px 6px 4px 0;font-size:13px}
+.picture{display:block;border:0;background:white;width:100%;height:135px;padding:3px;cursor:zoom-in}
+@media(max-width:620px){.variants{grid-template-columns:1fr 1fr}.photo-grid{grid-template-columns:1fr}}
 </style>
