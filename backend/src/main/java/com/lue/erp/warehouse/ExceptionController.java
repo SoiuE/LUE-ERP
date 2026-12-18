@@ -301,6 +301,7 @@ public class ExceptionController {
         BigDecimal da="GOODS".equals(stage)?delta:BigDecimal.ZERO;
         BigDecimal dp=Set.of("PENDING","DS").contains(stage)?delta:BigDecimal.ZERO;
         BigDecimal dx=delta.subtract(da).subtract(dp);
+        if(da.signum()<0)PickStock.require(db,w,goods,loc,da.negate());
         check(av.add(da).signum()>=0&&pending.add(dp).signum()>=0&&bad.add(dx).signum()>=0,"来源数量已变化，请刷新");
         db.update("UPDATE warehouse_goods_location_balances SET available_qty=?,pending_putaway_qty=?,abnormal_qty=? WHERE id=?",av.add(da),pending.add(dp),bad.add(dx),b.get("id"));
         db.update("""

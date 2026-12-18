@@ -464,12 +464,50 @@ public class GoodsProcurementController {
         return Map.of("documentId",doc,"bindingCreated",bindingCreated,"targetLocationId",to);
     }
 
+    @GetMapping("/replenishment")
+    public ApiResponse<Map<String,Object>> replenishment(@RequestParam long warehouseId,
+            @RequestParam(required=false) Long goodsId,@AuthenticationPrincipal AuthUser user){
+        require(user,"warehouse.location_stock.view");
+        var rows=db.queryForList("""
+            SELECT g.id goodsId,COALESCE(i.display_code,g.goods_code) goodsCode,g.goods_name goodsName,
+              l.id sourceLocationId,l.location_code sourceCode,b.available_qty-COALESCE(op.held,0) freeQty,
+              COALESCE(op.held,0) heldQty,r.id targetLocationId,r.location_code targetCode,
+              COALESCE(rb.available_qty,0) dailyQty,r.capacity_qty-COALESCE(u.usedQty,0) room
+            FROM warehouse_goods_location_balances b
+            JOIN warehouse_goods g ON g.id=b.warehouse_goods_id AND g.is_deleted=FALSE
+            LEFT JOIN goods_code_issues i ON i.goods_id=g.id
+            JOIN warehouse_location_policy l ON l.id=b.location_id AND l.zone_code='BH' AND l.bin_use='GOODS' AND l.status='ACTIVE'
+            LEFT JOIN open_goods_picks op ON op.warehouse_id=b.warehouse_id AND op.warehouse_goods_id=g.id AND op.location_id=l.id
+            LEFT JOIN warehouse_location_policy r ON r.warehouse_id=b.warehouse_id AND r.location_code=COALESCE(i.display_code,g.goods_code)
+              AND r.zone_code='RC' AND r.bin_use='GOODS' AND r.status='ACTIVE'
+            LEFT JOIN warehouse_goods_location_balances rb ON rb.location_id=r.id AND rb.warehouse_goods_id=g.id
+            LEFT JOIN (SELECT location_id,SUM(available_qty+locked_qty+pending_putaway_qty+abnormal_qty) usedQty
+                       FROM warehouse_goods_location_balances GROUP BY location_id) u ON u.location_id=r.id
+            WHERE b.warehouse_id=? AND b.available_qty>0 AND (? IS NULL OR g.id=?)
+            ORDER BY dailyQty,goodsCode,sourceCode LIMIT 500
+            """,warehouseId,goodsId,goodsId);
+        return ApiResponse.ok(Map.of("items",rows));
+    }
+
     @PostMapping("/moves") @Transactional
     public ApiResponse<Map<String,Object>> move(@RequestBody Map<String,Object> body,@AuthenticationPrincipal AuthUser user) {
         require(user,"warehouse.goods.move");Map<String,Object> prior=begin("MOVE",body,user);if(prior!=null)return ApiResponse.ok(prior);
         long warehouse=id(body,"warehouseId"),goods=id(body,"goodsId"),from=id(body,"sourceLocationId"),to=id(body,"targetLocationId");BigDecimal amount=qty(body,"quantity",true);
         if(from==to)throw new IllegalArgumentException("来源和目标库位不能相同");checkLocation(warehouse,from,false);checkLocation(warehouse,to,false);
-        lockGood(goods);checkPutawayTarget(warehouse,to,goods,user,true);
+        lockGood(goods);
+        if("BH_RC".equals(body.get("purpose"))){
+            if(LocationRules.primary(db,warehouse,goods,from)||!LocationRules.primary(db,warehouse,goods,to))
+                throw new IllegalArgumentException("补货只能从备货箱转到同名日常位");
+            for(String side:List.of("source","target")){
+                long location="source".equals(side)?from:to;
+                var bin=db.queryForMap("SELECT location_code,scan_code FROM warehouse_locations WHERE id=? FOR UPDATE",location);
+                String scan=Objects.toString(body.get(side+"Scan"),"").trim();
+                if(!bin.get("location_code").equals(body.get(side+"Code")) ||
+                    (!scan.isEmpty()&&!scan.equals(bin.get("location_code"))&&!scan.equals(bin.get("scan_code"))))
+                    throw new IllegalArgumentException("库位已变更或扫码不匹配，请核对后刷新");
+            }
+        }
+        checkPutawayTarget(warehouse,to,goods,user,true);
         lockCost(warehouse,goods);Map<String,Object> c=cost(warehouse,goods);BigDecimal unit=dec(c.get("average_unit_cost")),value=amount.multiply(unit).setScale(4,RoundingMode.HALF_UP);
         long doc=document("MOVE",warehouse,goods,null,from,to,amount,unit,value,user.id());
         change(doc,warehouse,goods,from,"MOVE_OUT",amount.negate(),ZERO,unit,value.negate(),user.id());
@@ -503,6 +541,7 @@ public class GoodsProcurementController {
         db.update("INSERT IGNORE INTO warehouse_goods_location_balances(warehouse_id,warehouse_goods_id,location_id,position_status) VALUES (?,?,?,'LOCATED')",warehouse,goods,location);
         Map<String,Object> before=db.queryForMap("SELECT available_qty,pending_putaway_qty FROM warehouse_goods_location_balances WHERE warehouse_id=? AND warehouse_goods_id=? AND location_id=? FOR UPDATE",warehouse,goods,location);
         BigDecimal available=dec(before.get("available_qty")),pending=dec(before.get("pending_putaway_qty"));BigDecimal nextAvailable=available.add(availableDelta),nextPending=pending.add(pendingDelta);
+        if(availableDelta.signum()<0)PickStock.require(db,warehouse,goods,location,availableDelta.negate());
         if(nextAvailable.signum()<0||nextPending.signum()<0)throw new IllegalArgumentException("来源库位数量不足；货品库位库存不允许负数");
         db.update("UPDATE warehouse_goods_location_balances SET available_qty=?,pending_putaway_qty=? WHERE warehouse_id=? AND warehouse_goods_id=? AND location_id=?",nextAvailable,nextPending,warehouse,goods,location);
         db.update("INSERT INTO warehouse_goods_stock_flows(document_id,warehouse_id,warehouse_goods_id,location_id,flow_type,available_delta,pending_putaway_delta,available_before,available_after,pending_before,pending_after,unit_cost_snapshot,cost_amount_snapshot,operator_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",doc,warehouse,goods,location,type,availableDelta,pendingDelta,available,nextAvailable,pending,nextPending,unit,value,operator);

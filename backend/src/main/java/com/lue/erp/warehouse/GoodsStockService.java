@@ -29,6 +29,8 @@ public class GoodsStockService {
         db.update("INSERT IGNORE INTO warehouse_goods_location_balances(warehouse_id,warehouse_goods_id,location_id,position_status) VALUES (?,?,?,'LOCATED')",warehouse,goods,location);
         Map<String,Object> bin=db.queryForMap("SELECT available_qty,pending_putaway_qty FROM warehouse_goods_location_balances WHERE warehouse_id=? AND warehouse_goods_id=? AND location_id=? FOR UPDATE",warehouse,goods,location);
         BigDecimal available=dec(bin.get("available_qty"));BigDecimal shortage=qty.subtract(available.max(BigDecimal.ZERO)).max(BigDecimal.ZERO);
+        // For handoff the stock is already held by this pick. Never spend another batch's share.
+        PickStock.require(db,warehouse,goods,location,dispatchId==null?qty:BigDecimal.ZERO);
         if(!allowShortage&&(shortage.signum()>0||qty.compareTo(beforeQty)>0))throw new IllegalArgumentException("来源库位或仓库货品数量不足");
         BigDecimal nextQty=beforeQty.subtract(qty);
         BigDecimal amount=nextQty.signum()==0&&beforeQty.signum()>0?beforeCost:qty.multiply(unit).setScale(4,RoundingMode.HALF_UP);

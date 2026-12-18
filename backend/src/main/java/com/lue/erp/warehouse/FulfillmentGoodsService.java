@@ -36,10 +36,52 @@ public class FulfillmentGoodsService {
 
     public List<Map<String,Object>> tasks(long dispatch,long warehouse){
         List<Map<String,Object>> rows=db.queryForList("SELECT t.id taskId,di.id dispatchItemId,di.document_item_id itemId,i.platform_sku platformSku,i.sku_id skuId,i.composition_version_id compositionVersionId,g.id goodsId,g.goods_code goodsCode,g.goods_name goodsName,g.specification,g.barcode goodsBarcode,t.units_per_sku unitsPerSku,t.planned_qty plannedQty,t.picked_qty pickedQty,t.shipped_qty shippedQty FROM fulfillment_goods_tasks t JOIN fulfillment_dispatch_items di ON di.id=t.dispatch_item_id JOIN fulfillment_document_items i ON i.id=di.document_item_id JOIN warehouse_goods g ON g.id=t.warehouse_goods_id WHERE di.dispatch_id=? ORDER BY di.id,t.id",dispatch);
-        for(Map<String,Object> row:rows){long good=((Number)row.get("goodsId")).longValue();List<Map<String,Object>> locations=db.queryForList("SELECT l.id locationId,l.location_code locationCode,l.scan_code scanCode,l.location_type locationType,COALESCE(b.available_qty,0) availableQty,COALESCE(a.is_primary_pick,FALSE) primaryPick FROM warehouse_location_policy l LEFT JOIN warehouse_goods_location_balances b ON b.warehouse_id=l.warehouse_id AND b.location_id=l.id AND b.warehouse_goods_id=? LEFT JOIN warehouse_goods_location_assignments a ON a.location_id=l.id AND a.warehouse_goods_id=? AND a.status='ACTIVE' WHERE l.warehouse_id=? AND l.status='ACTIVE' AND l.bin_use='GOODS' AND (COALESCE(b.available_qty,0)>0 OR COALESCE(a.is_primary_pick,FALSE)=TRUE) ORDER BY COALESCE(a.is_primary_pick,FALSE) DESC,COALESCE(b.available_qty,0) DESC,l.location_code",good,good,warehouse);
-            row.put("locations",locations);BigDecimal available=locations.stream().map(v->dec(v.get("availableQty")).max(BigDecimal.ZERO)).reduce(BigDecimal.ZERO,BigDecimal::add);row.put("shortageQty",dec(row.get("plannedQty")).subtract(available).max(BigDecimal.ZERO));
+        String mode=db.queryForObject("""
+            SELECT f.document_type FROM fulfillment_documents f JOIN fulfillment_dispatches d ON d.document_id=f.id
+            WHERE d.id=?
+            """,String.class,dispatch);
+        boolean stocking="PLATFORM_WAREHOUSE_STOCKING".equals(mode);
+        Map<Long,BigDecimal> proposed=new HashMap<>();
+        for(var row:rows){
+            long good=((Number)row.get("goodsId")).longValue();
+            var locations=db.queryForList("""
+                SELECT l.id locationId,l.location_code locationCode,l.scan_code scanCode,l.location_type locationType,
+                       l.zone_code zoneCode,b.available_qty physicalQty,b.available_qty-COALESCE(op.held,0) availableQty,
+                       (l.zone_code='RC') primaryPick
+                FROM warehouse_goods_location_balances b JOIN warehouse_location_policy l ON l.id=b.location_id
+                LEFT JOIN open_goods_picks op ON op.warehouse_id=b.warehouse_id AND op.location_id=l.id AND op.warehouse_goods_id=b.warehouse_goods_id
+                WHERE b.warehouse_id=? AND b.warehouse_goods_id=? AND l.status='ACTIVE' AND l.bin_use='GOODS'
+                  AND b.available_qty>COALESCE(op.held,0)
+                ORDER BY l.location_code
+                """,warehouse,good);
+            BigDecimal need=dec(row.get("plannedQty")).subtract(dec(row.get("pickedQty")));
+            for(var bin:locations){
+                long id=((Number)bin.get("locationId")).longValue();
+                bin.put("remaining",dec(bin.get("availableQty")).subtract(proposed.getOrDefault(id,BigDecimal.ZERO)));
+            }
+            locations.sort(Comparator.<Map<String,Object>>comparingInt(b->priority(b,stocking,need))
+                .thenComparing(b->dec(b.get("remaining")),Comparator.reverseOrder()));
+            BigDecimal left=need;
+            for(var bin:locations){
+                BigDecimal take=dec(bin.get("remaining")).max(BigDecimal.ZERO).min(left);
+                proposed.merge(((Number)bin.get("locationId")).longValue(),take,BigDecimal::add);
+                bin.put("suggestedQty",take);
+                left=left.subtract(take);
+            }
+            row.put("locations",locations);
+            row.put("shortageQty",left);
             row.put("picks",db.queryForList("SELECT p.id pickId,p.location_id locationId,l.location_code locationCode,p.picked_qty pickedQty,p.shipped_qty shippedQty FROM fulfillment_goods_picks p JOIN warehouse_locations l ON l.id=p.location_id WHERE p.task_id=? ORDER BY p.id",row.get("taskId")));
         }return rows;
+    }
+
+    private static int priority(Map<String,Object> bin,boolean stocking,BigDecimal need){
+        BigDecimal free=dec(bin.get("remaining"));
+        if(free.signum()<=0)return 4;
+        boolean bh="BH".equals(bin.get("zoneCode"));
+        if(!stocking)return bh?1:0;
+        if(!bh)return 3;
+        if(free.compareTo(dec(bin.get("physicalQty")))==0 && free.compareTo(need)<=0)return 0;
+        return 1;
     }
 
     public Map<String,Object> pick(long dispatch,long warehouse,Map<String,Object> body,long operator){
@@ -52,6 +94,7 @@ public class FulfillmentGoodsService {
         if(bin==null||!Set.of("STORAGE","PRIMARY_PICK").contains(bin.get("locationType")))throw new IllegalArgumentException("来源库位无效或不可拣");
         String scan=string(body,"locationScan");if(scan!=null&&!scan.equals(bin.get("locationCode"))&&!scan.equals(bin.get("scanCode")))throw new IllegalArgumentException("扫描库位与选择的来源位不一致");
         BigDecimal after=dec(taskRow.get("pickedQty")).add(qty);if(after.compareTo(dec(taskRow.get("plannedQty")))>0)throw new IllegalArgumentException("货品实拣超过本批次计划");
+        BigDecimal free=PickStock.require(db,warehouse,good,location,qty);
         db.update("INSERT INTO fulfillment_goods_picks(task_id,warehouse_id,location_id) VALUES (?,?,?) ON DUPLICATE KEY UPDATE id=id",task,warehouse,location);
         Map<String,Object> pick=db.queryForMap("SELECT id,picked_qty FROM fulfillment_goods_picks WHERE task_id=? AND location_id=? FOR UPDATE",task,location);
         db.update("UPDATE fulfillment_goods_picks SET picked_qty=picked_qty+? WHERE id=?",qty,pick.get("id"));db.update("UPDATE fulfillment_goods_tasks SET picked_qty=? WHERE id=?",after,task);
@@ -61,9 +104,7 @@ public class FulfillmentGoodsService {
         BigDecimal possible=component.stream().map(v->dec(v.get("picked_qty")).divide(dec(v.get("units_per_sku")),4,RoundingMode.DOWN)).min(BigDecimal::compareTo).orElse(BigDecimal.ZERO);
         db.update("UPDATE fulfillment_dispatch_items SET picked_qty=LEAST(planned_qty,?) WHERE id=?",possible,dispatchItem);
         db.update("UPDATE fulfillment_dispatches SET status=IF((SELECT COUNT(*) FROM fulfillment_dispatch_items WHERE dispatch_id=? AND picked_qty<planned_qty)=0,'PICKED','PICKING') WHERE id=?",dispatch,dispatch);
-        BigDecimal stock=Objects.requireNonNull(db.queryForObject("SELECT COALESCE(available_qty,0) FROM warehouse_goods_location_balances WHERE warehouse_id=? AND warehouse_goods_id=? AND location_id=?",BigDecimal.class,warehouse,good,location));
-        BigDecimal pickedAtBin=dec(pick.get("picked_qty")).add(qty);
-        return Map.of("taskId",task,"pickedQty",after,"plannedQty",taskRow.get("plannedQty"),"availableQty",stock,"shortageWarning",stock.compareTo(pickedAtBin)<0);
+        return Map.of("taskId",task,"pickedQty",after,"plannedQty",taskRow.get("plannedQty"),"availableQty",free,"shortageWarning",false);
     }
 
     public Map<String,Object> handoff(long dispatch,long warehouse,String type,Map<String,Object> body,long operator){
@@ -81,7 +122,7 @@ public class FulfillmentGoodsService {
             if(tasks.isEmpty())throw new IllegalArgumentException("履约批次缺少货品任务，请重新创建本地拣货批次");
             for(Map<String,Object> task:tasks){long taskId=((Number)task.get("id")).longValue(),good=((Number)task.get("goodsId")).longValue();BigDecimal remaining=quantity(skuShipped.multiply(dec(task.get("units"))),"货品实发量");if(remaining.compareTo(dec(task.get("pickedQty")).subtract(dec(task.get("shippedQty"))))>0)throw new IllegalArgumentException("货品实发量超过已拣数量");
                 List<Map<String,Object>> picks=db.queryForList("SELECT id,location_id locationId,picked_qty pickedQty,shipped_qty shippedQty FROM fulfillment_goods_picks WHERE task_id=? ORDER BY id FOR UPDATE",taskId);
-                for(Map<String,Object> pick:picks){if(remaining.signum()==0)break;BigDecimal can=dec(pick.get("pickedQty")).subtract(dec(pick.get("shippedQty")));BigDecimal use=can.min(remaining);if(use.signum()<=0)continue;long location=((Number)pick.get("locationId")).longValue();GoodsStockService.Outbound out=goods.outbound(warehouse,good,location,use,operator,"履约交接",dispatch,itemId,true);
+                for(Map<String,Object> pick:picks){if(remaining.signum()==0)break;BigDecimal can=dec(pick.get("pickedQty")).subtract(dec(pick.get("shippedQty")));BigDecimal use=can.min(remaining);if(use.signum()<=0)continue;long location=((Number)pick.get("locationId")).longValue();GoodsStockService.Outbound out=goods.outbound(warehouse,good,location,use,operator,"履约交接",dispatch,itemId,false);
                     db.update("UPDATE fulfillment_goods_picks SET shipped_qty=shipped_qty+? WHERE id=?",use,pick.get("id"));db.update("INSERT INTO fulfillment_goods_outbounds(pick_id,stock_document_id,quantity,unit_cost,cost_amount) VALUES (?,?,?,?,?)",pick.get("id"),out.documentId(),use,out.unitCost(),out.amount());
                     db.update("UPDATE warehouse_location_task_claims SET status='DONE' WHERE task_type='FULFILLMENT_PICK' AND source_type='fulfillment_goods_pick' AND source_id=?",pick.get("id"));
                     if(out.shortage().signum()>0){String warning="货品 "+good+" 库位 "+new LocationPresentation(db).describe(location)+" 缺货 "+out.shortage();warnings.add(warning);exception("FULFILLMENT_STOCK_SHORTAGE",itemId,dispatch,good,location,out.shortage(),warning);}
@@ -92,6 +133,13 @@ public class FulfillmentGoodsService {
             }
             db.update("UPDATE fulfillment_dispatch_items SET shipped_qty=? WHERE id=?",skuShipped,dispatchItem);
         }
+        // Partial handoff closes this dispatch, including skipped lines and untouched boxes.
+        db.update("""
+            UPDATE warehouse_location_task_claims c JOIN fulfillment_goods_picks p ON p.id=c.source_id
+            JOIN fulfillment_goods_tasks t ON t.id=p.task_id JOIN fulfillment_dispatch_items i ON i.id=t.dispatch_item_id
+            SET c.status='DONE' WHERE i.dispatch_id=? AND c.task_type='FULFILLMENT_PICK'
+            AND c.source_type='fulfillment_goods_pick' AND c.status='OPEN'
+            """,dispatch);
         consumePackages(dispatch,warehouse,type,items,shippedByItem,body,operator,warnings);
         return Map.of("shippedQty",total,"warnings",warnings,"status","HANDED_OFF");
     }

@@ -319,6 +319,33 @@ class WarehouseGoodsAcceptanceTest {
             }
             assertEquals(List.of("BH-TZ-0017","BH-TZ-0017-02","BH-TZ-0017-03"),db.queryForList(
                 "SELECT l.scan_code FROM bh_slots z JOIN warehouse_locations l ON l.id=z.location_id WHERE z.level_no=1 ORDER BY slot_no",String.class));
+            db.execute("SAVEPOINT beforeReplenish");
+            long box36=db.queryForObject("SELECT location_id FROM bh_cards WHERE sequence_no=1",Long.class);
+            db.update("UPDATE warehouse_goods_location_balances SET available_qty=38 WHERE location_id=?",ids.get(0));
+            db.update("UPDATE warehouse_goods_costs SET quantity=(SELECT SUM(available_qty+locked_qty+pending_putaway_qty+abnormal_qty) FROM warehouse_goods_location_balances WHERE warehouse_id=1 AND warehouse_goods_id=?),total_cost=quantity*average_unit_cost WHERE warehouse_id=1 AND warehouse_goods_id=?",good,good);
+            db.update("INSERT INTO fulfillment_dispatch_items(dispatch_id,document_item_id,planned_qty) VALUES(?,?,9)",dispatch,originalItem);
+            db.update("INSERT INTO fulfillment_goods_tasks(dispatch_item_id,warehouse_goods_id,units_per_sku,planned_qty) VALUES(LAST_INSERT_ID(),?,1,9)",good);
+            long task36=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+            var svc36=new com.lue.erp.warehouse.FulfillmentGoodsService(db,new ObjectMapper());
+            var bins36=(List<?>)svc36.tasks(dispatch,1).get(0).get("locations");
+            assertEquals("RC",((Map<?,?>)bins36.get(0)).get("zoneCode"));
+            db.update("UPDATE fulfillment_documents SET document_type='PLATFORM_WAREHOUSE_STOCKING' WHERE id=?",original);
+            bins36=(List<?>)svc36.tasks(dispatch,1).get(0).get("locations");
+            assertEquals("BH",((Map<?,?>)bins36.get(0)).get("zoneCode"));
+            svc36.pick(dispatch,1,Map.of("taskId",task36,"locationId",box36,"quantity",4),1);
+            assertThrows(IllegalArgumentException.class,()->svc36.pick(dispatch,1,Map.of("taskId",task36,"locationId",box36,"quantity",3),1));
+            assertTrue(proc.replenishment(1,good,admin).data().toString().contains("heldQty=4"));
+            assertTrue(racks.stockSummary(1,good,null,admin).data().toString().contains("lockedQty=4"));
+            var move36=new HashMap<String,Object>(Map.of("warehouseId",1,"goodsId",good,"sourceLocationId",box36,
+                "targetLocationId",ids.get(0),"purpose","BH_RC","sourceCode","BH-TZ-0017","targetCode","TZ-0017","quantity",3,"idempotencyKey","tooMuch36"));
+            assertThrows(IllegalArgumentException.class,()->proc.move(move36,admin));
+            move36.put("quantity",2);
+            move36.put("idempotencyKey","move36");
+            proc.move(move36,admin);
+            proc.move(move36,admin);
+            assertEquals(40,db.queryForObject("SELECT available_qty FROM warehouse_goods_location_balances WHERE location_id=?",Integer.class,ids.get(0)));
+            assertEquals(4,db.queryForObject("SELECT available_qty FROM warehouse_goods_location_balances WHERE location_id=?",Integer.class,box36));
+            db.execute("ROLLBACK TO SAVEPOINT beforeReplenish");
             long card=db.queryForObject("SELECT id FROM bh_cards WHERE sequence_no=2",Long.class);
             assertThrows(IllegalArgumentException.class,()->racks.release(card,admin,request));
             db.update("UPDATE warehouse_goods_location_balances SET available_qty=0 WHERE location_id=(SELECT location_id FROM bh_cards WHERE id=?)",card);
