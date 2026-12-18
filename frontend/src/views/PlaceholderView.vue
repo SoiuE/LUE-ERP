@@ -33,6 +33,7 @@ const quickWork = computed(() => [
   {title:'订单与导入',description:'查看订单和平台导入批次',path:'/orders',permission:'menu.imports'},
   {title:'本地履约',description:'拣货、短缺、交接与预约',path:'/fulfillment',permission:'menu.fulfillment'},
   {title:'采购与收货',description:'采购单、实收与上架作业',path:'/purchases',permission:'menu.purchases'},
+  {title:'选品中心',description:'录入链接、查重和整理候选商品',path:'/selection',permission:'selection.view'},
   {title:'仓库货品',description:'查看货品编码、规格与主图',path:'/warehouse-goods',permission:'master.goods.view'},
   {title:'仓库与库位',description:'查看仓库层级、库位和货品绑定',path:'/warehouse-locations',permission:'warehouse.locations.view'},
   {title:'库位库存',description:'查库存分布、待上架和流水',path:'/location-inventory',permission:'warehouse.location_stock.view'},

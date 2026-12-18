@@ -35,6 +35,7 @@ const router = createRouter({
       { path: 'shops', component: MasterDataView, props: { kind: 'shops' }, meta: { title: '店铺管理', permission: 'master.shops.view' } },
       { path: 'skus', component: MasterDataView, props: { kind: 'skus' }, meta: { title: 'SKU 中心', permission: 'master.skus.view' } },
       { path: 'skus/:skuId/details', component: SkuProductDetailsView, meta: { title: '销售 SKU 详情', permission: 'master.skus.view' } },
+      { path: 'selection', component: () => import('./views/SelectionView.vue'), meta: { title: '选品中心', permission: 'selection.view' } },
       { path: 'warehouse-goods', component: WarehouseGoodsView, meta: { title: '仓库货品', permission: 'master.goods.view' } },
       { path: 'images', component: ImageLibraryView, meta: { title: '图片库', permission: 'menu.images' } },
       { path: 'image-search', component: ImageSearchView, meta: { title: '以图搜商品', permission: 'menu.image-search' } },

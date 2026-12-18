@@ -31,6 +31,7 @@ const collapsed = ref(false)
 const groups = [
   { id:'overview', title:'经营总览', icon:DataBoard, items:[{title:'经营工作台',path:'/',permission:'menu.dashboard',icon:DataBoard}] },
   { id:'products', title:'商品与映射', icon:Goods, items:[
+    {title:'选品中心',path:'/selection',permission:'selection.view',icon:Tickets},
     {title:'内部销售 SKU 与组成清单',path:'/skus',permission:'master.skus.view',icon:Goods},
     {title:'仓库货品',path:'/warehouse-goods',permission:'master.goods.view',icon:TakeawayBox},
     {title:'图片库',path:'/images',permission:'menu.images',icon:Picture},

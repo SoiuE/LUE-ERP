@@ -532,6 +532,36 @@ class WarehouseGoodsAcceptanceTest {
         });
     }
 
+    @Test void selectionUsesTemporaryCodesAndDoesNotCreateGoods(){
+        var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var desk=new SelectionController(db,context.getBean(AuthService.class));
+            var batch=new SelectionController.Batch(List.of("https://detail.1688.com/offer/1234567.html?spm=x",
+                "https://m.1688.com/offer/1234567.html","javascript:bad","https://example.org/item?id=2"));
+            assertThrows(AccessDeniedException.class,()->desk.add(batch,denied));
+            var before=db.queryForObject("SELECT COUNT(*) FROM goods_code_issues",Long.class);
+            var result=items(desk.add(batch,admin).data(),"items");
+            assertEquals("新增",result.get(0).get("state"));
+            assertEquals("已存在",result.get(1).get("state"));
+            assertEquals(result.get(0).get("code"),result.get(1).get("code"));
+            assertEquals("无效链接",result.get(2).get("state"));
+            desk.add(batch,admin);
+            assertEquals(2L,desk.list("","",1,admin).data().get("total"));
+            var row=items(desk.list("1234567","DRAFT",1,admin).data(),"items").get(0);
+            long id=((Number)row.get("id")).longValue();
+            var cat=db.queryForObject("SELECT id FROM goods_categories WHERE code='TZ'",Long.class);
+            var submit=new SelectionController.Draft(0,"贴纸","Stickers",cat,"500 贴",new BigDecimal("2.25"),"","SUBMIT");
+            assertThrows(IllegalArgumentException.class,()->desk.save(id,new SelectionController.Draft(0,"","",null,"",null,"","SUBMIT"),admin));
+            desk.save(id,submit,admin);
+            assertThrows(IllegalArgumentException.class,()->desk.save(id,submit,admin));
+            assertEquals(1L,desk.list(row.get("code").toString(),"READY",1,admin).data().get("total"));
+            desk.save(id,new SelectionController.Draft(1,null,null,null,null,null,null,"WITHDRAW"),admin);
+            assertEquals(2L,desk.list("","DRAFT",1,admin).data().get("total"));
+            assertEquals(before,db.queryForObject("SELECT COUNT(*) FROM goods_code_issues",Long.class));
+        });
+    }
+
     @Test void multipleSkusShareGoodsAndOneSkuExpandsSeveralGoods() {
         long cup=goods("Cup"),accessory=goods("Accessory"),replacement=goods("Alternative cup");
         long a=sku(),b=sku();
