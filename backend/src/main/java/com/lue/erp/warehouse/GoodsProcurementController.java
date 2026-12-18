@@ -35,7 +35,7 @@ public class GoodsProcurementController {
         view(user);
         return ApiResponse.ok(Map.of(
             "suppliers",db.queryForList("SELECT id,supplier_name supplierName FROM suppliers WHERE status='ACTIVE' AND is_deleted=FALSE ORDER BY supplier_name"),
-            "goods",db.queryForList("SELECT id,goods_code goodsCode,goods_name goodsName,specification,unit,reference_purchase_price referencePrice FROM warehouse_goods WHERE status='ACTIVE' AND is_deleted=FALSE ORDER BY goods_code LIMIT 1000"),
+            "goods",db.queryForList("SELECT id,goods_code goodsCode,goods_name goodsName,specification,unit,reference_purchase_price referencePrice FROM warehouse_goods g WHERE status='ACTIVE' AND is_deleted=FALSE AND NOT EXISTS(SELECT 1 FROM goods_retirements r WHERE r.live_goods=g.id) ORDER BY goods_code LIMIT 1000"),
             "warehouses",db.queryForList("SELECT id,warehouse_code warehouseCode,warehouse_name warehouseName FROM warehouses WHERE status='ACTIVE' ORDER BY warehouse_code")));
     }
 
@@ -125,7 +125,7 @@ public class GoodsProcurementController {
         String no=nextCode("PURCHASE_ORDER","PO");
         db.update("INSERT INTO purchase_orders(po_no,supplier_id,warehouse_id,tracking_no,order_no,expected_arrival_date,note,created_by) VALUES (?,?,?,?,?,?,?,?)",no,supplier,warehouse,body.get("trackingNo"),body.get("orderNo"),blank(body.get("expectedArrivalDate"))?null:body.get("expectedArrivalDate"),body.get("note"),user.id());
         long purchaseId=lastId();Set<Long> seen=new HashSet<>();
-        for(Map<String,Object> line:lines){long goods=id(line,"goodsId");if(!seen.add(goods))throw new IllegalArgumentException("同一货品请合并为一行");exists("SELECT COUNT(*) FROM warehouse_goods WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE",goods,"货品不存在或已停用");BigDecimal qty=qty(line,"quantity",true),price=qty(line,"suggestedPrice",false);db.update("INSERT INTO purchase_order_items(purchase_order_id,warehouse_goods_id,ordered_qty,unit_price,total_amount,note) VALUES (?,?,?,?,?,?)",purchaseId,goods,qty,price,qty.multiply(price).setScale(4,RoundingMode.HALF_UP),line.get("note"));}
+        for(Map<String,Object> line:lines){long goods=id(line,"goodsId");ExceptionController.requireTrading(db,goods);if(!seen.add(goods))throw new IllegalArgumentException("同一货品请合并为一行");exists("SELECT COUNT(*) FROM warehouse_goods WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE",goods,"货品不存在或已停用");BigDecimal qty=qty(line,"quantity",true),price=qty(line,"suggestedPrice",false);db.update("INSERT INTO purchase_order_items(purchase_order_id,warehouse_goods_id,ordered_qty,unit_price,total_amount,note) VALUES (?,?,?,?,?,?)",purchaseId,goods,qty,price,qty.multiply(price).setScale(4,RoundingMode.HALF_UP),line.get("note"));}
         Map<String,Object> result=Map.of("id",purchaseId,"poNo",no);finish("CREATE",body,purchaseId,result);return ApiResponse.ok(result);
     }
 
@@ -285,7 +285,7 @@ public class GoodsProcurementController {
                 """,warehouse,tg,lastId(),wrong);
             if(amount.signum()==0)return Map.of("itemId",itemId,"receiptNo",no,"quantity",ZERO,"wrong",wrong);
         }
-        lockGood(goods);
+        lockActive(goods);
         lockCost(warehouse,goods);
         Map<String,Object> cost=cost(warehouse,goods);BigDecimal beforeQty=dec(cost.get("quantity")),beforeTotal=dec(cost.get("total_cost"));
         BigDecimal incoming=amount.multiply(price).setScale(4,RoundingMode.HALF_UP),afterQty=beforeQty.add(amount),afterTotal=beforeTotal.add(incoming),beforeAverage=dec(cost.get("average_unit_cost"));
@@ -491,7 +491,7 @@ public class GoodsProcurementController {
             LEFT JOIN warehouse_goods_location_balances rb ON rb.location_id=r.id AND rb.warehouse_goods_id=g.id
             LEFT JOIN (SELECT location_id,SUM(available_qty+locked_qty+pending_putaway_qty+abnormal_qty) usedQty
                        FROM warehouse_goods_location_balances GROUP BY location_id) u ON u.location_id=r.id
-            WHERE b.warehouse_id=? AND b.available_qty>0 AND (? IS NULL OR g.id=?)
+            WHERE b.warehouse_id=? AND b.available_qty>0 AND NOT EXISTS(SELECT 1 FROM goods_retirements r WHERE r.live_goods=g.id) AND (? IS NULL OR g.id=?)
             ORDER BY dailyQty,goodsCode,sourceCode LIMIT 500
             """,warehouseId,goodsId,goodsId);
         return ApiResponse.ok(Map.of("items",rows));
@@ -528,6 +528,7 @@ public class GoodsProcurementController {
         require(user,"warehouse.goods.outbound");Map<String,Object> prior=begin("OUTBOUND",body,user);if(prior!=null)return ApiResponse.ok(prior);
         long warehouse=id(body,"warehouseId"),goods=id(body,"goodsId"),from=id(body,"sourceLocationId");BigDecimal amount=qty(body,"quantity",true);
         String reason=String.valueOf(body.getOrDefault("reason","")).trim();if(reason.isEmpty()||reason.length()>500)throw new IllegalArgumentException("出库原因必填，最多 500 字符");
+        ExceptionController.requireTrading(db,goods);
         GoodsStockService.Outbound written=new GoodsStockService(db).outbound(warehouse,goods,from,amount,user.id(),reason,null,null,false);
         Map<String,Object> result=Map.of("documentId",written.documentId(),"unitCostSnapshot",written.unitCost(),"costAmountSnapshot",written.amount());finish("OUTBOUND",body,written.documentId(),result);return ApiResponse.ok(result);
     }
@@ -556,6 +557,10 @@ public class GoodsProcurementController {
     }
 
     private void lockGood(long goods){
+        ExceptionController.requireTrading(db,goods);
+        lockActive(goods);
+    }
+    private void lockActive(long goods){
         List<Long> rows=db.query("SELECT id FROM warehouse_goods WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE FOR UPDATE",(rs,n)->rs.getLong(1),goods);
         if(rows.isEmpty())throw new IllegalArgumentException("货品不存在或已停用");
     }
@@ -604,6 +609,7 @@ public class GoodsProcurementController {
         if(type==null)throw new IllegalArgumentException("收货库位不存在、已停用或不属于采购仓库");
         BinCapacity.requireRoom(db,warehouse,location,qty);
         if("PENDING_PUTAWAY".equals(type))return true;
+        ExceptionController.requireTrading(db,goods);
         if("STORAGE".equals(type)&&!db.queryForList("""
             SELECT z.location_id FROM bh_slots z LEFT JOIN bh_cards k ON k.live_location=z.location_id
             WHERE z.location_id=? AND z.warehouse_id=? AND k.id IS NULL FOR UPDATE

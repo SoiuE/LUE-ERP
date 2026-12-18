@@ -332,6 +332,8 @@ class WarehouseGoodsAcceptanceTest {
             db.update("UPDATE fulfillment_documents SET document_type='PLATFORM_WAREHOUSE_STOCKING' WHERE id=?",original);
             bins36=(List<?>)svc36.tasks(dispatch,1).get(0).get("locations");
             assertEquals("BH",((Map<?,?>)bins36.get(0)).get("zoneCode"));
+            assertThrows(IllegalArgumentException.class,()->exceptions.retire(
+                new com.lue.erp.warehouse.ExceptionController.Retirement(good,0,"START","dispatch active"),admin));
             svc36.pick(dispatch,1,Map.of("taskId",task36,"locationId",box36,"quantity",4),1);
             assertThrows(IllegalArgumentException.class,()->svc36.pick(dispatch,1,Map.of("taskId",task36,"locationId",box36,"quantity",3),1));
             assertTrue(proc.replenishment(1,good,admin).data().toString().contains("heldQty=4"));
@@ -386,6 +388,25 @@ class WarehouseGoodsAcceptanceTest {
             assertEquals(23,db.queryForObject("SELECT received_qty FROM purchase_order_items WHERE id=?",Integer.class,itemBH));
             assertEquals(13,db.queryForObject("SELECT available_qty FROM warehouse_goods_location_balances WHERE location_id=?",Integer.class,empty));
             assertEquals("BH-TZ-0017-04",db.queryForObject("SELECT scan_code FROM warehouse_locations WHERE id=?",String.class,empty));
+            var start37=new com.lue.erp.warehouse.ExceptionController.Retirement(good,0,"START","end of line");
+            assertThrows(AccessDeniedException.class,()->exceptions.retire(start37,denied));
+            exceptions.retire(start37,admin);
+            assertThrows(IllegalArgumentException.class,()->exceptions.retire(start37,admin));
+            assertTrue(racks.stockSummary(1,good,null,admin).data().toString().contains("availableQty=0"));
+            long id37=db.queryForObject("SELECT id FROM goods_retirements WHERE live_goods=?",Long.class,good);
+            assertTrue(exceptions.list(1,admin).data().toString().contains("status=MOVING"));
+            var clear37=new com.lue.erp.warehouse.ExceptionController.Retirement(good,id37,"CLEAR","checked");
+            assertThrows(IllegalArgumentException.class,()->exceptions.retire(clear37,admin));
+            assertThrows(IllegalArgumentException.class,()->proc.move(Map.of("warehouseId",1,"goodsId",good,"sourceLocationId",empty,
+                "targetLocationId",ids.get(0),"quantity",1,"idempotencyKey","stop37"),admin));
+            assertTrue(((List<?>)proc.replenishment(1,good,admin).data().get("items")).isEmpty());
+            exceptions.retire(new com.lue.erp.warehouse.ExceptionController.Retirement(good,id37,"CANCEL","restore"),admin);
+            exceptions.retire(start37,admin);
+            assertThrows(IllegalArgumentException.class,()->exceptions.retire(clear37,admin));
+            db.update("UPDATE warehouse_goods_location_balances SET available_qty=0,pending_putaway_qty=0 WHERE warehouse_goods_id=?",good);
+            exceptions.retire(new com.lue.erp.warehouse.ExceptionController.Retirement(good,
+                db.queryForObject("SELECT id FROM goods_retirements WHERE live_goods=?",Long.class,good),"CLEAR","checked"),admin);
+            assertTrue(exceptions.list(1,admin).data().toString().contains("status=CLEARED"));
             db.execute("ROLLBACK TO SAVEPOINT directBH");
             long article=goods("receipt quality");
             long po=((Number)proc.create(Map.of("supplierId",supplier,"warehouseId",1,"idempotencyKey","create33",

@@ -31,7 +31,7 @@ public class FulfillmentGoodsService {
         db.update("UPDATE fulfillment_dispatch_items SET composition_version_id=? WHERE id=?",version,dispatchItem);
         List<Map<String,Object>> rows=db.queryForList("SELECT ci.warehouse_goods_id goodsId,ci.quantity units FROM sku_composition_items ci JOIN warehouse_goods g ON g.id=ci.warehouse_goods_id WHERE ci.version_id=? AND ci.substitute_for_item_id IS NULL AND g.is_deleted=FALSE",version);
         if(rows.isEmpty())throw new IllegalArgumentException("组成版本没有可拣仓库货品");
-        for(Map<String,Object> row:rows){BigDecimal planned=quantity(dec(row.get("units")).multiply(skuQty),"货品需求");db.update("INSERT INTO fulfillment_goods_tasks(dispatch_item_id,warehouse_goods_id,units_per_sku,planned_qty) VALUES (?,?,?,?)",dispatchItem,row.get("goodsId"),row.get("units"),planned);}
+        for(Map<String,Object> row:rows){ExceptionController.requireTrading(db,((Number)row.get("goodsId")).longValue());BigDecimal planned=quantity(dec(row.get("units")).multiply(skuQty),"货品需求");db.update("INSERT INTO fulfillment_goods_tasks(dispatch_item_id,warehouse_goods_id,units_per_sku,planned_qty) VALUES (?,?,?,?)",dispatchItem,row.get("goodsId"),row.get("units"),planned);}
     }
 
     public List<Map<String,Object>> tasks(long dispatch,long warehouse){
@@ -88,6 +88,7 @@ public class FulfillmentGoodsService {
         long task=id(body,"taskId"),location=id(body,"locationId");BigDecimal qty=positive(body,"quantity");
         Map<String,Object> taskRow=db.queryForMap("SELECT t.id,t.warehouse_goods_id goodsId,t.planned_qty plannedQty,t.picked_qty pickedQty,t.dispatch_item_id dispatchItemId FROM fulfillment_goods_tasks t JOIN fulfillment_dispatch_items di ON di.id=t.dispatch_item_id WHERE t.id=? AND di.dispatch_id=? FOR UPDATE",task,dispatch);
         long good=((Number)taskRow.get("goodsId")).longValue();
+        ExceptionController.requireTrading(db,good);
         String code=db.query("SELECT goods_code FROM warehouse_goods WHERE id=? AND is_deleted=FALSE",r->r.next()?r.getString(1):null,good);
         String barcode=string(body,"barcode");if(barcode!=null){Integer n=db.queryForObject("SELECT COUNT(*) FROM warehouse_goods WHERE id=? AND (barcode=? OR goods_code=?)",Integer.class,good,barcode,barcode);if(n==null||n==0)throw new IllegalArgumentException("扫描货品与拣货任务不一致："+code);}
         Map<String,Object> bin=db.query("SELECT location_code locationCode,scan_code scanCode,location_type locationType FROM warehouse_location_policy WHERE id=? AND warehouse_id=? AND status='ACTIVE' AND bin_use='GOODS' FOR UPDATE",r->r.next()?Map.of("locationCode",r.getString(1),"scanCode",Objects.toString(r.getString(2),""),"locationType",r.getString(3)):null,location,warehouse);

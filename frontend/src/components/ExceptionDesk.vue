@@ -6,6 +6,7 @@
         <el-radio-button value="CASE">待处理批次</el-radio-button>
         <el-radio-button value="HOLD">预留单 ({{count}})</el-radio-button>
         <el-radio-button value="MOVES">改位记录</el-radio-button>
+        <el-radio-button value="RETIRE">货品淘汰</el-radio-button>
         <el-radio-button value="BIN">库存隔离</el-radio-button>
         <el-radio-button value="ORDER">平台退回</el-radio-button>
         <el-radio-button value="SWAP">换货复验</el-radio-button><el-radio-button value="WRONG">供应商错发</el-radio-button><el-radio-button value="LOG">处理记录</el-radio-button>
@@ -83,7 +84,36 @@
         <el-table-column prop="operatorId" label="操作人 ID" width="95"/>
       </el-table>
       <template v-else>
-        <p v-if="mode==='SWAP'">仅列出已寄出且等待换货的批次。合格件转 DS，残次件转 CC，请分次确认。按原退供成本回补，不增加采购已收量。错发补货请回原采购单办理。</p>
+        <template v-if="mode==='RETIRE'">
+          <el-alert :closable="false" type="warning" title="淘汰对所有仓库生效。原位清空后仍保留货号和绑定，TT 库存须另行处理。"/>
+          <div style="display:flex;gap:12px;margin:12px 0;align-items:center">
+            <el-select v-if="retire" v-model="candidate" filterable clearable placeholder="搜索货品编码或名称" style="width:300px">
+              <el-option v-for="g in candidates" :key="g.id" :value="g.id" :label="g.goodsCode+' · '+g.goodsName"/>
+            </el-select>
+            <el-button v-if="retire" type="warning" :disabled="!candidate||busy" @click="startRetirement">发起淘汰</el-button>
+            <el-checkbox v-model="showCancelled">显示已撤销</el-checkbox>
+          </div>
+          <el-table :data="retireRows" max-height="245" empty-text="暂无淘汰单">
+            <el-table-column label="全仓货品" min-width="150"><template #default="{row}">#{{row.id}} · {{row.product}}<br>{{row.name}}</template></el-table-column>
+            <el-table-column label="状态" width="150"><template #default="{row}">{{row.status==='MOVING'?'待清仓复核':row.status==='CLEARED'?'已清空，待释放':'已撤销'}}</template></el-table-column>
+            <el-table-column prop="original" label="原位余量" width="96"/>
+            <el-table-column prop="waiting" label="锁定及待上架" width="120"/>
+            <el-table-column prop="retiredQty" label="TT 存量" width="90"/>
+            <el-table-column prop="otherQty" label="其他隔离" width="96"/>
+            <el-table-column label="操作记录" min-width="155"><template #default="{row}">
+              {{row.reason}} · 用户 {{row.startedBy}} · {{row.startedAt}}
+              <div v-if="row.reviewedBy">{{row.reviewNote}} · 用户 {{row.reviewedBy}} · {{row.reviewedAt}}</div>
+            </template></el-table-column>
+            <el-table-column v-if="retire" width="160" label="复核"><template #default="{row}">
+              <template v-if="row.status==='MOVING'">
+                <el-button link type="primary" :disabled="!!Number(row.original)||!!Number(row.waiting)" @click="changeRetirement(row,'CLEAR')">原位已清空</el-button>
+                <el-button link @click="changeRetirement(row,'CANCEL')">撤销</el-button>
+              </template>
+            </template></el-table-column>
+          </el-table>
+          <p>当前仓库可转 TT 的明细 · 每次选择一个来源，按实搬数量确认。已预留的部分请在预留单处理。</p>
+        </template>
+        <p v-else-if="mode==='SWAP'">仅列出已寄出且等待换货的批次。合格件转 DS，残次件转 CC，请分次确认。按原退供成本回补，不增加采购已收量。错发补货请回原采购单办理。</p>
         <p v-else>{{mode==='ORDER'?'按原履约出库单及平台 SKU 退回，按货品件数计入待检库存。':mode==='BIN'?'选择已收货或在库的货品，填写本次需要隔离的数量。':'可分批处理。质检合格先转待上架区，再从库存分布进行分箱。'}}</p>
         <el-table :data="sources" height="26vh" highlight-current-row @row-click="choose">
           <el-table-column prop="origin" label="来源 ID" width="90"/>
@@ -128,8 +158,8 @@ import {ElMessage,ElMessageBox} from 'element-plus'
 import {api} from '../api'
 type Source={kind:string,origin:number,goods:number,product:string,stage:string,code:string,qty:number}
 type Bin={id:number,code:string,zone:string,occupied:number|null,lastGoods:number|null,room:number}
-type Data={reservations:Hold[],changes:Record<string,unknown>[],wrong:Record<string,unknown>[],sources:Source[],targets:Bin[],routes:Record<string,string[]>,history:Record<string,unknown>[]}
-const props=defineProps<{warehouseId?:number,manage:boolean,outbound:boolean,receive:boolean}>()
+type Data={retirements:any[],reservations:Hold[],changes:Record<string,unknown>[],wrong:Record<string,unknown>[],sources:Source[],targets:Bin[],routes:Record<string,string[]>,history:Record<string,unknown>[]}
+const props=defineProps<{retire:boolean,goodsList:{id:number,goodsCode:string,goodsName:string}[],warehouseId?:number,manage:boolean,outbound:boolean,receive:boolean}>()
 const emit=defineEmits(['changed'])
 const names:Record<string,string>={SWAP:'待复验',GOODS:'可用',PENDING:'待上架',RETURN:'已发货',CC:'残次隔离',TG:'待退供应商',PT:'平台待检',TT:'淘汰隔离',DS:'合格待上架',SEND:'寄回供应商',SCRAP:'报废出库'}
 const originNames:Record<string,string>={SWAP:'换货',RECEIPT:'采购收货',BIN:'库存',CASE:'批次',ORDER:'出库'}
@@ -163,7 +193,35 @@ async function decide(row:Hold,operation:'confirm'|'cancel'|'move'){
     emit('changed');await load()
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
-const sources=computed(()=>data.value?.sources.filter(s=>s.kind===mode.value&&matches(s))||[])
+const candidate=ref<number>(),showCancelled=ref(false)
+const ongoing=computed(()=>new Map((data.value?.retirements||[]).filter(r=>r.status!=='CANCELLED').map(r=>[r.goods,r])))
+const candidates=computed(()=>props.goodsList.filter(g=>!ongoing.value.has(g.id)))
+const retireRows=computed(()=>data.value?.retirements.filter(r=>(showCancelled.value||r.status!=='CANCELLED')&&matches(r))||[])
+const sources=computed(()=>data.value?.sources.filter(s=>matches(s)&&(mode.value==='RETIRE'
+  ? s.kind==='BIN'&&ongoing.value.has(s.goods) : s.kind===mode.value))||[])
+function startRetirement(){
+  const g=candidates.value.find(x=>x.id===candidate.value)
+  if(g)void changeRetirement({goods:g.id,product:g.goodsCode,id:0},'START')
+}
+async function changeRetirement(row:any,action:string){
+  if(busy.value)return
+  const message=action==='START'?'全仓暂停新采购、正式上架、补货和正常拣货。先结清分箱和拣货任务。':
+    action==='CLEAR'?'请确认已现场核对所有日常位、备货箱及待上架位。此步骤不会释放编号，复核后不能撤销。':
+    '恢复正常业务。已转入 TT 的库存仍留在隔离区。'
+  let note=''
+  try{
+    note=(await ElMessageBox.prompt(message,row.product+' · 填写原因或复核说明',{inputPattern:/^.{1,500}$/,inputErrorMessage:'请输入 1 至 500 字'})).value.trim()
+  }catch{return}
+  if(!note)return ElMessage.warning('请填写说明')
+  busy.value=true
+  try{
+    await api(root+'/retire',{method:'POST',body:JSON.stringify({goods:row.goods,revision:row.id,action,note})})
+    candidate.value=undefined
+    ElMessage.success('淘汰单已更新')
+    emit('changed')
+    await load()
+  }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
 const wrongRows=computed(()=>data.value?.wrong.filter(matches)||[])
 async function sendBack(row:any){
   let tracking=''
@@ -179,7 +237,7 @@ async function sendBack(row:any){
 const history=computed(()=>data.value?.history.filter(matches)||[])
 const isExit=(z:string)=>['SEND','SCRAP'].includes(z)
 const exit=computed(()=>isExit(zone.value))
-const options=computed(()=>(data.value?.routes[src.value?.stage||'']||[]).filter(z=>!isExit(z)||props.outbound))
+const options=computed(()=>mode.value==='RETIRE'?['TT']:(data.value?.routes[src.value?.stage||'']||[]).filter(z=>!isExit(z)||props.outbound))
 const bins=computed(()=>(data.value?.targets||[]).filter(b=>b.zone===zone.value&&Number(b.room)>=qty.value&&
   (zone.value==='DS'||b.occupied==null||(b.occupied===src.value?.goods&&b.lastGoods===src.value?.goods)))
   .sort((a,b)=>Number(b.occupied!=null)-Number(a.occupied!=null)))
@@ -193,6 +251,12 @@ function choose(s:Source){
   if(!canAct.value)return
   src.value=s;zone.value=options.value[0]||'';qty.value=Math.min(1,Number(s.qty))
   reference.value='';reason.value='';scan.value='';tracking.value='';exchange.value=false
+  if(mode.value==='RETIRE'){
+    const row=ongoing.value.get(s.goods)
+    reference.value='TT-'+row.id
+    reason.value=row.reason
+    qty.value=Number(s.qty)
+  }
   key=Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
 }
 async function load(){
@@ -210,7 +274,7 @@ async function submit(planning:boolean){
   try{
     const result=await api<{id:number}>(planning?root+'/reserve':root,{method:'POST',body})
     ElMessage.success((planning?'已生成预留单 #':'已记账，处理单 #')+result.id)
-    emit('changed');mode.value=planning?'HOLD':mode.value==='SWAP'||(zone.value==='SEND'&&exchange.value)?'SWAP':'CASE';await load()
+    emit('changed');mode.value=planning?'HOLD':mode.value==='RETIRE'?'RETIRE':mode.value==='SWAP'||(zone.value==='SEND'&&exchange.value)?'SWAP':'CASE';await load()
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
 </script>

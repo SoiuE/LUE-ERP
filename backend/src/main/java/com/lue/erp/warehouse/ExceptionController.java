@@ -126,6 +126,70 @@ public class ExceptionController {
         return result;
     }
 
+    static void requireTrading(JdbcTemplate db,long goods){
+        db.queryForObject("SELECT id FROM warehouse_goods WHERE id=? FOR UPDATE",Long.class,goods);
+        if(!db.queryForList("SELECT id FROM goods_retirements WHERE live_goods=? FOR UPDATE",goods).isEmpty())
+            throw new IllegalArgumentException("货品正在淘汰，已暂停采购、正常上架、补货和履约");
+    }
+
+    public record Retirement(long goods,long revision,String action,String note){}
+
+    @PostMapping("/retire") @Transactional(isolation=Isolation.READ_COMMITTED)
+    public ApiResponse<Map<String,Object>> retire(@RequestBody Retirement input,@AuthenticationPrincipal AuthUser user){
+        auth.requirePermission(user.id(),"warehouse.location_stock.view");
+        auth.requirePermission(user.id(),"warehouse.retire.manage");
+        long goods=input.goods();
+        check(input.note()!=null&&!input.note().isBlank()&&input.note().length()<=500,"请填写原因或复核说明");
+        check(!db.queryForList("SELECT id FROM warehouse_goods WHERE id=? AND is_deleted=FALSE FOR UPDATE",goods).isEmpty(),"货品不存在");
+        var ids=db.queryForList("SELECT id FROM goods_retirements WHERE live_goods=? FOR UPDATE",Long.class,goods);
+        if("START".equals(input.action())){
+            check(ids.isEmpty()&&input.revision()==0,"已发起淘汰，请刷新");
+            check(db.queryForList("""
+                SELECT t.id FROM fulfillment_goods_tasks t JOIN fulfillment_dispatch_items i ON i.id=t.dispatch_item_id
+                JOIN fulfillment_dispatches d ON d.id=i.dispatch_id
+                WHERE t.warehouse_goods_id=? AND d.status IN ('PICKING','PICKED')
+                """,goods).isEmpty(),"请先处理该货品未交接的拣货批次");
+            check(db.queryForList("""
+                SELECT c.id FROM putaway_plans p JOIN warehouse_location_task_claims c
+                ON c.source_type='PUTAWAY_PLAN' AND c.source_id=p.id
+                WHERE p.goods_id=? AND c.status='OPEN'
+                """,goods).isEmpty(),"请先完成或取消分箱上架");
+            db.update("INSERT INTO goods_retirements(goods_id,reason,started_by) VALUES(?,?,?)",goods,input.note(),user.id());
+        }else{
+            check(!ids.isEmpty()&&ids.get(0)==input.revision(),"淘汰单已变化，请刷新");
+            boolean clear="CLEAR".equals(input.action());
+            check(clear||"CANCEL".equals(input.action()),"操作无效");
+            if(clear){
+                check(db.queryForList("""
+                    SELECT b.id FROM warehouse_goods_location_balances b LEFT JOIN warehouse_location_policy l ON l.id=b.location_id
+                    WHERE b.warehouse_goods_id=? AND (b.locked_qty<>0 OR b.pending_putaway_qty<>0 OR
+                      (COALESCE(l.bin_use,'REVIEW')<>'EXCEPTION' AND (b.available_qty<>0 OR b.abnormal_qty<>0))) FOR UPDATE
+                    """,goods).isEmpty(),"仍有原位库存、未定位、锁定或待上架数量");
+                check(db.queryForList("SELECT id FROM exception_reservations WHERE goods_id=? AND status='OPEN' FOR UPDATE",goods).isEmpty(),"请先结清异常预留");
+            }
+            check(db.update("""
+                UPDATE goods_retirements SET status=?,reviewed_by=?,reviewed_at=NOW(),review_note=?
+                WHERE id=? AND status='MOVING'
+                """,clear?"CLEARED":"CANCELLED",user.id(),input.note(),input.revision())==1,"已复核，不能重复操作");
+        }
+        return ApiResponse.ok(Map.of("goods",goods));
+    }
+
+    private List<Map<String,Object>> retirements(){
+        return db.queryForList("""
+            SELECT r.id,r.goods_id goods,g.goods_code product,g.goods_name name,r.status,r.reason,r.started_by startedBy,
+              r.started_at startedAt,r.reviewed_by reviewedBy,r.review_note reviewNote,r.reviewed_at reviewedAt,
+              COALESCE(SUM(IF(COALESCE(l.bin_use,'REVIEW')='EXCEPTION',0,b.available_qty+b.abnormal_qty)),0) original,
+              COALESCE(SUM(b.locked_qty+b.pending_putaway_qty),0) waiting,
+              COALESCE(SUM(IF(l.zone_code='TT',b.abnormal_qty,0)),0) retiredQty,
+              COALESCE(SUM(IF(l.zone_code<>'TT' AND l.bin_use='EXCEPTION',b.abnormal_qty,0)),0) otherQty
+            FROM goods_retirements r JOIN warehouse_goods g ON g.id=r.goods_id
+            LEFT JOIN warehouse_goods_location_balances b ON b.warehouse_goods_id=r.goods_id
+            LEFT JOIN warehouse_location_policy l ON l.id=b.location_id
+            GROUP BY r.id,g.id ORDER BY r.status,r.id DESC
+            """);
+    }
+
     @GetMapping
     public ApiResponse<Map<String,Object>> list(@RequestParam long warehouseId,@AuthenticationPrincipal AuthUser user){
         auth.requirePermission(user.id(),"warehouse.location_stock.view");
@@ -165,7 +229,7 @@ public class ExceptionController {
             FROM exception_relocations m JOIN exception_reservations r ON r.id=m.reservation_id JOIN warehouse_goods g ON g.id=r.goods_id
             WHERE r.warehouse_id=? ORDER BY m.created_at DESC LIMIT 500
             """,w);
-        return ApiResponse.ok(Map.of("reservations",reservations,"changes",changes,"wrong",wrong,"sources",sources,"targets",db.queryForList(TARGETS,w),"history",history,"routes",ROUTES));
+        return ApiResponse.ok(Map.of("retirements",retirements(),"reservations",reservations,"changes",changes,"wrong",wrong,"sources",sources,"targets",db.queryForList(TARGETS,w),"history",history,"routes",ROUTES));
     }
 
     public record Action(long warehouseId,String kind,long origin,String destination,Long target,BigDecimal quantity,
