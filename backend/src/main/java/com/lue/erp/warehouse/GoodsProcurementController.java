@@ -49,16 +49,23 @@ public class GoodsProcurementController {
     public ApiResponse<Map<String,Object>> receiptLocations(@RequestParam long warehouseId,@AuthenticationPrincipal AuthUser user) {
         view(user);
         List<Map<String,Object>> locations=db.queryForList("""
-            SELECT l.id,l.location_code locationCode,l.location_type locationType,
+            SELECT l.id,l.location_code locationCode,l.location_type locationType,l.zone_code zoneCode,
+              z.category slotCategory,z.first_no firstNo,z.last_no lastNo,k.goods_id cardGoodsId,
+              l.capacity_qty-COALESCE(u.usedQty,0) room,
               (SELECT MIN(a.warehouse_goods_id) FROM warehouse_goods_location_assignments a WHERE a.warehouse_id=l.warehouse_id AND a.location_id=l.id AND a.status='ACTIVE') assignedGoodsId,
               (SELECT COUNT(*) FROM warehouse_goods_location_assignments a WHERE a.warehouse_id=l.warehouse_id AND a.location_id=l.id AND a.status='ACTIVE') assignmentCount,
               (SELECT COUNT(*) FROM warehouse_goods_location_balances b WHERE b.warehouse_id=l.warehouse_id AND b.location_id=l.id AND (b.available_qty<>0 OR b.locked_qty<>0 OR b.pending_putaway_qty<>0 OR b.abnormal_qty<>0)) occupiedRows,
               (SELECT COUNT(*) FROM warehouse_location_task_claims t WHERE t.warehouse_id=l.warehouse_id AND t.location_id=l.id AND t.status='OPEN') openTasks
             FROM warehouse_location_policy l JOIN warehouses w ON w.id=l.warehouse_id
+            LEFT JOIN bh_slots z ON z.location_id=l.id
+            LEFT JOIN bh_cards k ON k.live_location=l.id
+            LEFT JOIN (SELECT location_id,SUM(GREATEST(available_qty,0)+locked_qty+pending_putaway_qty+abnormal_qty) usedQty
+                       FROM warehouse_goods_location_balances GROUP BY location_id) u ON u.location_id=l.id
             WHERE l.warehouse_id=? AND w.status='ACTIVE' AND l.status='ACTIVE'
               AND l.bin_use IN ('PENDING','GOODS')
-              AND (NOT EXISTS(SELECT 1 FROM bh_slots z WHERE z.location_id=l.id)
-                   OR EXISTS(SELECT 1 FROM bh_cards k WHERE k.live_location=l.id AND k.state='ACTIVE'))
+              AND (k.id IS NULL OR k.state='ACTIVE')
+              AND NOT EXISTS(SELECT 1 FROM warehouse_location_task_claims c WHERE c.location_id=l.id
+                AND c.status='OPEN' AND c.task_type IN ('SPLIT','WRONG','EXCEPTION'))
             ORDER BY l.location_code
             """,warehouseId);
         return ApiResponse.ok(Map.of("items",locations));
@@ -104,7 +111,7 @@ public class GoodsProcurementController {
     public ApiResponse<Map<String,Object>> purchase(@PathVariable long id,@AuthenticationPrincipal AuthUser user) {
         view(user);
         Map<String,Object> result=db.queryForMap("SELECT p.id,p.po_no poNo,p.status,p.warehouse_id warehouseId,w.warehouse_name warehouseName,p.tracking_no trackingNo,p.order_no orderNo,p.expected_arrival_date expectedArrivalDate,p.note,p.created_at createdAt,s.supplier_name supplierName FROM purchase_orders p JOIN suppliers s ON s.id=p.supplier_id LEFT JOIN warehouses w ON w.id=p.warehouse_id WHERE p.id=?",id);
-        List<Map<String,Object>> lines=db.queryForList("SELECT i.id,i.warehouse_goods_id goodsId,g.goods_code goodsCode,g.goods_name goodsName,g.specification,g.unit,i.ordered_qty orderedQty,i.confirmed_qty confirmedQty,i.received_qty receivedQty,i.unit_price suggestedPrice,i.total_amount totalAmount FROM purchase_order_items i JOIN warehouse_goods g ON g.id=i.warehouse_goods_id WHERE i.purchase_order_id=? ORDER BY i.id",id);
+        List<Map<String,Object>> lines=db.queryForList("SELECT i.id,i.warehouse_goods_id goodsId,g.goods_code goodsCode,COALESCE((SELECT display_code FROM goods_code_issues WHERE goods_id=g.id),g.goods_code) receiptCode,g.goods_name goodsName,g.specification,g.unit,i.ordered_qty orderedQty,i.confirmed_qty confirmedQty,i.received_qty receivedQty,i.unit_price suggestedPrice,i.total_amount totalAmount FROM purchase_order_items i JOIN warehouse_goods g ON g.id=i.warehouse_goods_id WHERE i.purchase_order_id=? ORDER BY i.id",id);
         if(lines.isEmpty())throw new IllegalArgumentException("不是仓库货品采购单");
         result.put("items",lines);return ApiResponse.ok(result);
     }
@@ -278,7 +285,7 @@ public class GoodsProcurementController {
                 """,warehouse,tg,lastId(),wrong);
             if(amount.signum()==0)return Map.of("itemId",itemId,"receiptNo",no,"quantity",ZERO,"wrong",wrong);
         }
-        boolean pendingPutaway=good.signum()>0&&checkReceiptLocation(warehouse,location,goods,user,orderId,itemId);
+        lockGood(goods);
         lockCost(warehouse,goods);
         Map<String,Object> cost=cost(warehouse,goods);BigDecimal beforeQty=dec(cost.get("quantity")),beforeTotal=dec(cost.get("total_cost"));
         BigDecimal incoming=amount.multiply(price).setScale(4,RoundingMode.HALF_UP),afterQty=beforeQty.add(amount),afterTotal=beforeTotal.add(incoming),beforeAverage=dec(cost.get("average_unit_cost"));
@@ -286,6 +293,7 @@ public class GoodsProcurementController {
         if(beforeQty.signum()<0){coveredNegative=amount.min(beforeQty.negate());BigDecimal targetTotal=afterQty.signum()>0?afterQty.multiply(price).setScale(4,RoundingMode.HALF_UP):afterQty.multiply(beforeAverage).setScale(4,RoundingMode.HALF_UP);variance=afterTotal.subtract(targetTotal);afterTotal=targetTotal;}
         BigDecimal afterAverage=afterQty.signum()==0?beforeAverage:afterTotal.divide(afterQty,6,RoundingMode.HALF_UP);
         db.update("INSERT INTO purchase_receipts(receipt_no,purchase_order_id,purchase_order_item_id,warehouse_goods_id,warehouse_id,received_qty,actual_unit_price,over_receipt_reason,receipt_note,received_by) VALUES (?,?,?,?,?,?,?,?,?,?)",no,orderId,itemId,goods,warehouse,amount,price,line.get("overReceiptReason"),note,user.id());long receiptId=lastId();
+        boolean pendingPutaway=good.signum()>0&&checkReceiptLocation(warehouse,location,goods,user,orderId,itemId,receiptId,good);
         if(replacement!=null)db.update("INSERT INTO wrong_delivery_replacements(receipt_id,wrong_id,tracking_no) VALUES(?,?,?)",receiptId,replacement,tracking);
         if(coveredNegative.signum()>0)db.update("INSERT INTO warehouse_goods_negative_cost_variances(purchase_receipt_id,warehouse_id,warehouse_goods_id,covered_negative_qty,variance_amount) VALUES (?,?,?,?,?)",receiptId,warehouse,goods,coveredNegative,variance);
         db.update("INSERT INTO warehouse_goods_cost_layers(warehouse_id,warehouse_goods_id,purchase_receipt_id,quantity,actual_unit_price,amount,average_before,average_after) VALUES (?,?,?,?,?,?,?,?)",warehouse,goods,receiptId,amount,price,incoming,beforeAverage,afterAverage);
@@ -591,10 +599,26 @@ public class GoodsProcurementController {
             """,Long.class,warehouse,location,pending?"PENDING":"GOODS");
         if(found.isEmpty())throw new IllegalArgumentException(pending?"请选择启用的待上架区库位":"请选择启用的日常或备货区库位");
     }
-    private boolean checkReceiptLocation(long warehouse,long location,long goods,AuthUser user,long order,long itemId){
+    private boolean checkReceiptLocation(long warehouse,long location,long goods,AuthUser user,long order,long itemId,long receiptId,BigDecimal qty){
         String type=db.query("SELECT l.location_type FROM warehouse_location_policy l JOIN warehouses w ON w.id=l.warehouse_id WHERE l.warehouse_id=? AND l.id=? AND l.status='ACTIVE' AND w.status='ACTIVE' AND l.bin_use IN ('PENDING','GOODS') FOR UPDATE",r->r.next()?r.getString(1):null,warehouse,location);
         if(type==null)throw new IllegalArgumentException("收货库位不存在、已停用或不属于采购仓库");
+        BinCapacity.requireRoom(db,warehouse,location,qty);
         if("PENDING_PUTAWAY".equals(type))return true;
+        if("STORAGE".equals(type)&&!db.queryForList("""
+            SELECT z.location_id FROM bh_slots z LEFT JOIN bh_cards k ON k.live_location=z.location_id
+            WHERE z.location_id=? AND z.warehouse_id=? AND k.id IS NULL FOR UPDATE
+            """,location,warehouse).isEmpty()){
+            if(BinCapacity.used(db,location,true).signum()>0 ||
+               !db.queryForList("SELECT id FROM warehouse_location_task_claims WHERE location_id=? AND status='OPEN' FOR UPDATE",location).isEmpty())
+                throw new IllegalArgumentException("备货箱已占用，请刷新后重选");
+            db.update("""
+                INSERT INTO warehouse_location_task_claims(warehouse_id,location_id,task_type,source_type,source_id,planned_qty,status)
+                VALUES(?,?,'BH_RECEIPT','purchase_receipt',?,?,'DONE')
+                """,warehouse,location,receiptId,qty);
+            long claim=lastId();
+            ReserveBoxes.reserve(db,warehouse,goods,location,claim,null);
+            ReserveBoxes.finish(db,claim,true);
+        }
         boolean primary=LocationRules.primary(db,warehouse,goods,location);
         if(!Set.of("STORAGE","PRIMARY_PICK").contains(type))throw new IllegalArgumentException("收货库位类型不允许收货");
         List<Long> assigned=db.query("SELECT warehouse_goods_id FROM warehouse_goods_location_assignments WHERE warehouse_id=? AND location_id=? AND status='ACTIVE' FOR UPDATE",(r,n)->r.getLong(1),warehouse,location);
@@ -603,8 +627,6 @@ public class GoodsProcurementController {
         if(occupied!=null&&occupied>0)throw new IllegalArgumentException("所选空库位已有库存，或已有其他货品库存");
         if(!assigned.isEmpty())syncPrimary(warehouse,goods,location,primary);
         if(assigned.isEmpty()){
-            Long existingBindings=db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_assignments a JOIN warehouse_location_policy l ON l.id=a.location_id AND l.warehouse_id=a.warehouse_id WHERE a.warehouse_id=? AND a.warehouse_goods_id=? AND a.status='ACTIVE' AND l.status='ACTIVE' AND l.bin_use='GOODS'",Long.class,warehouse,goods);
-            if(existingBindings!=null&&existingBindings>0)throw new IllegalArgumentException("请使用该货品已有的有效绑定库位");
             Long tasks=db.queryForObject("SELECT COUNT(*) FROM warehouse_location_task_claims WHERE warehouse_id=? AND location_id=? AND status='OPEN'",Long.class,warehouse,location);
             if(tasks!=null&&tasks>0)throw new IllegalArgumentException("所选空库位有未完成占用任务");
             int updated=db.update("UPDATE warehouse_goods_location_assignments SET status='ACTIVE',is_primary_pick=? WHERE warehouse_id=? AND warehouse_goods_id=? AND location_id=? AND status='INACTIVE'",primary,warehouse,goods,location);

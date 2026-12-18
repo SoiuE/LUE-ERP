@@ -55,7 +55,7 @@
     <van-search v-model="locationQuery" placeholder="搜索仓库、区域、货架、层、位或编码" />
     <div class="location-options">
       <van-empty v-if="!pickerLocations.length" description="没有符合条件的库位" />
-      <button v-for="loc in pickerLocations" :key="loc.id" class="location-option" @click="chooseLocation(loc)"><span><LocationDisplay :location="loc"/><small>{{ locationEffect(loc.id) }}</small></span><van-tag :type="loc.locationType==='PENDING_PUTAWAY'?'warning':Number(loc.assignmentCount)>0?'primary':'success'">{{ loc.locationType==='PENDING_PUTAWAY'?'共用待上架':Number(loc.assignmentCount)>0?'本货品已绑定':'空闲库位' }}</van-tag></button>
+      <button v-for="loc in pickerLocations" :key="loc.id" class="location-option" @click="chooseLocation(loc)"><span><LocationDisplay :location="loc"/><small>{{ receiptHint(loc) }}</small></span><van-tag :type="loc.locationType==='PENDING_PUTAWAY'?'warning':Number(loc.assignmentCount)>0?'primary':'success'">{{ loc.locationType==='PENDING_PUTAWAY'?'共用待上架':Number(loc.assignmentCount)>0?'本货品已绑定':'空闲库位' }}</van-tag></button>
     </div>
   </van-popup>
 
@@ -108,12 +108,9 @@ function validNumber(value:any,positive=false){return value!==''&&value!==null&&
 function statusText(status:string){return ({DRAFT:'待确认',CONFIRMED:'待收货',PARTIALLY_RECEIVED:'部分收货',RECEIVED:'已收齐',CANCELLED:'已取消'} as Record<string,string>)[status]||'未知状态'}
 function locationName(id?:number){return locationLabel(locations.value.find(loc=>Number(loc.id)===Number(id)))}
 function locationEffect(id?:number){const loc=locations.value.find(loc=>Number(loc.id)===Number(id));return !loc?'请选择有效库位':loc.locationType==='PENDING_PUTAWAY'?'增加待上架库存，不建立专属绑定':Number(loc.assignmentCount)>0?'使用已有绑定，收货后增加可用库存':'收货成功后同步货品位点绑定，增加可用库存'}
-function availableLocations(line:any){
-  const own=locations.value.filter(loc=>loc.locationType!=='PENDING_PUTAWAY'&&Number(loc.assignmentCount)===1&&Number(loc.assignedGoodsId)===Number(line.goodsId))
-  return locations.value.filter(loc=>loc.locationType==='PENDING_PUTAWAY'||own.some(x=>x.id===loc.id)||(!own.length&&Number(loc.assignmentCount)===0&&Number(loc.occupiedRows)===0&&Number(loc.openTasks)===0&&!selected.value.some(other=>other.id!==line.id&&other.locationId===loc.id)))
-    .sort((a,b)=>Number(own.some(x=>x.id===b.id))-Number(own.some(x=>x.id===a.id)))
-}
-function validLocation(line:any){return !!line.locationId&&availableLocations(line).some(loc=>loc.id===line.locationId)}
+import {receiptBins,receiptHint} from '../../utils/receiptBins'
+function availableLocations(line:any){return receiptBins(locations.value,line,selected.value,Number(line.receiveQty))}
+function validLocation(line:any){return !!line.locationId&&availableLocations(line).some(loc=>loc.id===line.locationId&&!loc.tooSmall)}
 function selectAll(value:boolean){if(!saving.value)receivable.value.forEach(line=>line.selected=value)}
 function expandAll(){const value=!allExpanded.value;receivable.value.forEach(line=>line.expanded=value)}
 function chooseFor(line:any){if(saving.value)return;pickerLine.value=line;locationQuery.value='';pickerOpen.value=true}
@@ -134,7 +131,7 @@ async function open(id:number,nextMode:Mode){
     purchase.value=detail;mode.value=nextMode
     if(nextMode==='receipt'){
       if(!receivable.value.length)throw new Error('该采购单没有待收数量')
-      receivable.value.forEach(line=>{const options=availableLocations(line),own=options.filter(loc=>loc.locationType!=='PENDING_PUTAWAY'&&Number(loc.assignedGoodsId)===Number(line.goodsId)),pending=options.filter(loc=>loc.locationType==='PENDING_PUTAWAY');if(own.length===1)line.locationId=own[0].id;else if(!own.length&&pending.length===1)line.locationId=pending[0].id})
+      receivable.value.forEach(line=>{const options=availableLocations(line),own=options.filter(loc=>loc.locationType!=='PENDING_PUTAWAY'&&Number(loc.assignedGoodsId)===Number(line.goodsId)),pending=options.filter(loc=>loc.locationType==='PENDING_PUTAWAY');if(own.length===1&&!own[0].tooSmall)line.locationId=own[0].id;else if(!own.length&&pending.length===1&&!pending[0].tooSmall)line.locationId=pending[0].id})
     }
     updateViewport();visible.value=true;await nextTick();body.value?.scrollTo({top:0});toast.close()
   }catch(e){toast.close();showToast(error(e))}finally{opening.value=false}

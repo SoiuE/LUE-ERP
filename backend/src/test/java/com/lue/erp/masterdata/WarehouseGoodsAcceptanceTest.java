@@ -365,6 +365,28 @@ class WarehouseGoodsAcceptanceTest {
             assertThrows(IllegalArgumentException.class,()->racks.capacity(new WarehouseLocationsController.CapacityBatch(1,ids,BigDecimal.TEN,false),admin,request));
             db.update("INSERT INTO suppliers(supplier_code,supplier_name) VALUES('S33','supplier33')");
             long supplier=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+            db.execute("SAVEPOINT directBH");
+            long empty=db.queryForObject("SELECT location_id FROM bh_slots WHERE address='BH-TZ-A-01-02'",Long.class);
+            db.update("UPDATE warehouse_locations SET capacity_qty=20 WHERE id=?",empty);
+            db.update("UPDATE warehouse_goods_location_balances SET available_qty=0 WHERE location_id=?",ids.get(0));
+            db.update("UPDATE warehouse_locations SET capacity_qty=10 WHERE id=?",ids.get(0));
+            db.update("UPDATE warehouse_goods_costs SET quantity=(SELECT SUM(available_qty+locked_qty+pending_putaway_qty+abnormal_qty) FROM warehouse_goods_location_balances WHERE warehouse_id=1 AND warehouse_goods_id=?),total_cost=quantity*average_unit_cost WHERE warehouse_id=1 AND warehouse_goods_id=?",good,good);
+            long poBH=((Number)proc.create(Map.of("supplierId",supplier,"warehouseId",1,"idempotencyKey","createBH",
+                    "items",List.of(Map.of("goodsId",good,"quantity",23,"suggestedPrice",2))),admin).data().get("id")).longValue();
+            long itemBH=db.queryForObject("SELECT id FROM purchase_order_items WHERE purchase_order_id=?",Long.class,poBH);
+            db.update("UPDATE purchase_orders SET status='CONFIRMED' WHERE id=?",poBH);
+            db.update("UPDATE purchase_order_items SET confirmed_qty=23 WHERE id=?",itemBH);
+            assertEquals("PARTIALLY_RECEIVED",proc.receive(poBH,Map.of("warehouseId",1,"itemId",itemBH,"quantity",10,
+                "locationId",ids.get(0),"actualUnitPrice",2,"idempotencyKey","firstBH"),admin).data().get("status"));
+            assertTrue(proc.receiptLocations(1,admin).data().toString().contains("BH-TZ-A-01-02"));
+            Map<String,Object> restBH=Map.of("warehouseId",1,"itemId",itemBH,"quantity",13,
+                "locationId",empty,"actualUnitPrice",2,"idempotencyKey","restBH");
+            proc.receive(poBH,restBH,admin);
+            proc.receive(poBH,restBH,admin);
+            assertEquals(23,db.queryForObject("SELECT received_qty FROM purchase_order_items WHERE id=?",Integer.class,itemBH));
+            assertEquals(13,db.queryForObject("SELECT available_qty FROM warehouse_goods_location_balances WHERE location_id=?",Integer.class,empty));
+            assertEquals("BH-TZ-0017-04",db.queryForObject("SELECT scan_code FROM warehouse_locations WHERE id=?",String.class,empty));
+            db.execute("ROLLBACK TO SAVEPOINT directBH");
             long article=goods("receipt quality");
             long po=((Number)proc.create(Map.of("supplierId",supplier,"warehouseId",1,"idempotencyKey","create33",
                     "items",List.of(Map.of("goodsId",article,"quantity",100,"suggestedPrice",2))),admin).data().get("id")).longValue();
