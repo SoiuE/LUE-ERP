@@ -11,8 +11,10 @@
         <el-radio-button value="">全部</el-radio-button>
         <el-radio-button value="DRAFT">草稿</el-radio-button>
         <el-radio-button value="READY">待审核</el-radio-button>
+        <el-radio-button value="APPROVED">已建档</el-radio-button>
+        <el-radio-button value="PENDING_BIN">待分配主位</el-radio-button>
       </el-radio-group>
-      <el-input v-model="q" clearable maxlength="300" style="max-width:400px" placeholder="XP 编号、商品 ID、标题、品类或负责人" @clear="search" @keyup.enter="search"/>
+      <el-input v-model="q" clearable maxlength="300" style="max-width:400px" placeholder="XP 编号、货品编码、商品 ID、标题、品类或负责人" @clear="search" @keyup.enter="search"/>
       <el-button @click="search">查询</el-button>
     </div>
     <el-table :data="rows" v-loading="loading" empty-text="暂无符合条件的选品" stripe max-height="calc(100vh - 310px)">
@@ -23,17 +25,21 @@
         <strong>{{row.title||'待补充标题'}}</strong><div class="en">{{row.englishTitle}}</div>
         <a :href="row.url" target="_blank" rel="noopener noreferrer">{{source(row)}} ↗</a>
       </template></el-table-column>
+      <el-table-column label="货品 / 主位" min-width="148"><template #default="{row}">
+        <b>{{row.goodsCode||'—'}}</b>
+        <div v-if="row.goodsCode">{{row.warehouseName}} · {{Number(row.pendingBin)?'待分配':'已绑定'}}</div>
+      </template></el-table-column>
       <el-table-column label="品类" prop="category" min-width="110"/>
       <el-table-column label="采购规格" prop="specification" min-width="140" show-overflow-tooltip/>
       <el-table-column label="采购价（元）" min-width="115"><template #default="{row}">{{row.price??'—'}}</template></el-table-column>
       <el-table-column label="候选规格" width="100"><template #default="{row}">{{row.specCount}} 款</template></el-table-column>
       <el-table-column label="负责人" prop="owner" width="110"/>
       <el-table-column label="状态" width="100"><template #default="{row}">
-        <el-tag :type="row.status==='READY'?'warning':'info'">{{row.status==='READY'?'待审核':'草稿'}}</el-tag>
+        <el-tag :type="row.status==='READY'?'warning':'info'">{{row.status==='READY'?'待审核':row.status==='APPROVED'?'已建档':'草稿'}}</el-tag>
       </template></el-table-column>
       <el-table-column label="更新日期" width="128"><template #default="{row}">{{row.updatedAt?.slice(0,10)}}</template></el-table-column>
       <el-table-column label="操作" width="85" fixed="right"><template #default="{row}">
-        <el-button link type="primary" @click="open(row)">{{edit&&row.status==='DRAFT'?'编辑':'查看'}}</el-button>
+        <el-button link type="primary" @click="open(row)">{{edit&&row.status==='DRAFT'?'编辑':canReview&&row.status==='READY'?'审核':'查看'}}</el-button>
       </template></el-table-column>
     </el-table>
     <el-pagination layout="total, prev, pager, next" :current-page="page" :total="total" :page-size="30" @current-change="load"/>
@@ -57,7 +63,13 @@
     <el-drawer v-model="drawer" size="min(850px,96vw)" :before-close="beforeClose" :title="draft.code+' · 选品资料'" :close-on-click-modal="false">
       <a v-if="draft.url" :href="draft.url" target="_blank" rel="noopener noreferrer">打开采购来源 · {{source(draft)}} ↗</a>
       <p v-if="draft.status==='READY'&&(!draft.specs?.length||draft.shops?.length===0)" class="hint">待审资料缺少规格或店铺，请先撤回补齐。</p>
-      <el-form label-position="top" :disabled="!edit||busy||draft.status==='READY'" style="margin-top:20px">
+      <el-alert v-if="draft.goodsCode" type="success" :closable="false"
+        :title="draft.goodsCode+' · '+draft.warehouseName+(Number(draft.pendingBin)?' · 请在货品库位绑定中分配同名日常主位':' · 已绑定主位')"/>
+      <details v-if="draft.reviews?.length" open>
+        <summary>审核记录</summary>
+        <p v-for="(r,i) in draft.reviews" :key="i">{{r.reviewedAt}} · {{r.reviewer}} · {{r.decision==='RETURN'?'退回':'通过'}} {{r.reason}}</p>
+      </details>
+      <el-form label-position="top" :disabled="!writable||busy" style="margin-top:20px">
         <el-form-item label="中文标题"><el-input v-model="draft.title" maxlength="300"/></el-form-item>
         <el-form-item label="英文标题"><el-input v-model="draft.englishTitle" type="textarea" maxlength="500"/></el-form-item>
         <el-form-item label="货品品类"><el-select v-model="draft.categoryId" filterable clearable>
@@ -95,6 +107,10 @@
               </label>
               <el-button link type="primary" :disabled="busy" @click="attach(kind.key)">关联图片库 ID</el-button>
             </div>
+            <button v-if="writable && user?.permissions.includes('button.images.manage')" type="button"
+              class="paste-zone" @paste="paste($event,kind.key)" @click="($event.currentTarget as HTMLElement).focus()">
+              点击此处，按 Ctrl + V 粘贴{{kind.label}}
+            </button>
             <div v-for="photo in draft.photos.filter((x:any)=>x.purpose===kind.key)" :key="photo.id" class="tile">
               <button class="picture" @click="preview=photo"><ImageAssetPicture :asset="photo" thumbnail/></button>
               #{{photo.id}} {{photo.status==='ACTIVE'?'':'已停用'}}
@@ -104,13 +120,36 @@
         </div>
       </template>
       <p v-else>需要图片库权限才能查看和关联图片。</p>
+      <template v-if="canReview && draft.status==='READY'">
+        <el-divider content-position="left">人工审核 · 新建货品</el-divider>
+        <el-form label-position="top" :disabled="busy">
+          <el-form-item label="审核意见（退回必填）"><el-input v-model="review.reason" maxlength="500" type="textarea"/></el-form-item>
+          <div class="review-grid">
+            <el-form-item label="主位仓库"><el-select v-model="review.warehouseId">
+              <el-option v-for="w in draft.warehouses" :key="w.id" :value="w.id" :label="w.name"/>
+            </el-select></el-form-item>
+            <el-form-item label="采购单位"><el-input v-model.trim="review.unit" maxlength="32" placeholder="卷、包、个"/></el-form-item>
+            <el-form-item label="默认订单模式"><el-select v-model="review.mode">
+              <el-option value="JIT" label="JIT"/><el-option value="WAREHOUSE" label="备货仓发"/>
+            </el-select></el-form-item>
+            <el-form-item v-for="s in review.shops" :key="s.id" :label="s.name+' · 店铺前缀'">
+              <el-input v-model.trim="s.prefix" maxlength="16" :disabled="s.fixed||busy" placeholder="例如 A，确认后固定"/>
+            </el-form-item>
+          </div>
+        </el-form>
+        <p class="hint">将新建 1 个货品、{{draft.specs.length}} 个内部 SKU、{{draft.specs.length*review.shops.length}} 条店铺映射。首张成图作为货品主图。无空闲同名日常主位时转待分配。不会入库或发布。</p>
+      </template>
       <template #footer>
         <el-button :disabled="busy" @click="drawer=false">关闭</el-button>
         <template v-if="edit && draft.status==='DRAFT'">
           <el-button :disabled="busy" @click="save('SAVE')">保存草稿</el-button>
           <el-button type="primary" :disabled="!draft.options" :loading="busy" @click="save('SUBMIT')">保存并提交待审</el-button>
         </template>
-        <el-button v-else-if="edit && !busy" :loading="busy" @click="save('WITHDRAW')">撤回为草稿</el-button>
+        <el-button v-else-if="edit && !busy && draft.status==='READY'" :loading="busy" @click="save('WITHDRAW')">撤回为草稿</el-button>
+        <template v-if="canReview && draft.status==='READY'">
+          <el-button type="warning" :disabled="busy||!review.reason.trim()" @click="decide('RETURN')">退回修改</el-button>
+          <el-button type="primary" :loading="busy" :disabled="!review.unit||!review.warehouseId||!review.mode||!review.shops.length||!draft.specs.length||review.shops.some((s:any)=>!s.prefix)" @click="decide('APPROVE')">通过并建档</el-button>
+        </template>
       </template>
     </el-drawer>
     <el-dialog :model-value="!!preview" title="查看素材" append-to-body width="min(900px,95vw)" @close="preview=null">
@@ -125,6 +164,23 @@ import ImageAssetPicture from '../components/ImageAssetPicture.vue'
 import {api,type AuthUser} from '../api'
 const props=defineProps<{user?:AuthUser}>()
 const edit=computed(()=>props.user?.permissions.includes('selection.edit'))
+const canReview=computed(()=>props.user?.permissions.includes('selection.approve'))
+const review=ref<any>({})
+async function decide(decision:string){
+  if(busy.value)return
+  busy.value=true
+  try{
+    if(decision==='APPROVE'){
+      try{await ElMessageBox.confirm('确认建档并固定店铺前缀？通过后无法撤回。','审核 '+draft.value.code,{type:'warning'})}catch{return}
+    }
+    const shops=review.value.shops.map(({id,prefix}:any)=>({id,prefix}))
+    const body=JSON.stringify({...review.value,decision,revision:draft.value.revision,shops})
+    const result=await api<any>('/api/selection/'+draft.value.id+'/review',{method:'POST',body})
+    drawer.value=false
+    ElMessage.success(result.goodsCode?result.goodsCode+(result.assigned?' 已绑定主位':' 待分配主位'):'已退回草稿')
+    await load(page.value)
+  }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
 const q=ref(''),status=ref(''),page=ref(1),total=ref(0),loading=ref(false),busy=ref(false)
 const rows=ref<any[]>([]),categories=ref<any[]>([]),results=ref<any[]>([])
 const importing=ref(false),drawer=ref(false),links=ref(''),draft=ref<any>({})
@@ -162,6 +218,8 @@ async function open(row:any){
     const detail=await api<any>('/api/selection/'+row.id)
     if(detail.revision!==row.revision){await load(page.value);return ElMessage.warning('资料已更新，请重新打开')}
     draft.value={...row,...detail}
+    review.value={reason:'',unit:'',mode:'',warehouseId:detail.warehouses?.length===1?detail.warehouses[0].id:null,
+      shops:(detail.options||[]).filter((s:any)=>detail.shops.includes(s.id)).map((s:any)=>({...s,fixed:!!s.prefix}))}
     drawer.value=true
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
@@ -174,6 +232,17 @@ async function upload(e:Event,purpose:string){
   const input=e.target as HTMLInputElement
   const files=Array.from(input.files||[])
   input.value=''
+  await uploadFiles(files,purpose)
+}
+function paste(event:ClipboardEvent,purpose:string){
+  const files=Array.from(event.clipboardData?.files||[]).filter(file=>file.type.startsWith('image/'))
+  event.preventDefault()
+  if(!files.length)return ElMessage.warning('请先复制图片或截图，图片网址无法直接粘贴')
+  void uploadFiles(files,purpose)
+}
+async function uploadFiles(files:File[],purpose:string){
+  if(!files.length||busy.value||!writable.value||!props.user?.permissions.includes('button.images.manage'))return
+  if(files.some(file=>!['image/jpeg','image/png','image/gif'].includes(file.type)))return ElMessage.warning('请使用 JPEG、PNG 或 GIF 图片')
   if(files.length+draft.value.photos.length>20)return ElMessage.warning('每款最多 20 张')
   busy.value=true
   try{
@@ -224,6 +293,10 @@ a{color:var(--el-color-primary);text-decoration:none;font-size:13px}
 .en{color:var(--el-text-color-secondary);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .el-pagination{margin-top:16px;justify-content:flex-end}
 .variants{display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:12px;align-items:center}
+.paste-zone{width:100%;padding:16px 6px;background:white;border:1px dashed #91a6bc;border-radius:6px;cursor:pointer;color:#465d73}
+.paste-zone:focus{outline:2px solid var(--el-color-primary);background:var(--el-color-primary-light-9)}
+.review-grid{display:grid;gap:0 14px;grid-template-columns:repeat(auto-fit,minmax(185px,1fr))}
+details{margin:16px 0;overflow-wrap:anywhere}
 .hint{font-size:13px;color:var(--el-text-color-secondary)}
 .photo-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
 .photo-grid section{padding:14px;background:#f5f7fa;border-radius:10px}

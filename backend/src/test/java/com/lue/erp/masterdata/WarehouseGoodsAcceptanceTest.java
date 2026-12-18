@@ -62,6 +62,11 @@ class WarehouseGoodsAcceptanceTest {
         @Bean SalesSpecController sales(JdbcTemplate db,AuthService auth,WarehouseGoodsController goods){
             return new SalesSpecController(db,auth,goods,new com.lue.erp.mapping.ShopSkuMappingService(db,auth,new ObjectMapper()));
         }
+        @Bean SelectionReviewController review(JdbcTemplate db,AuthService auth,WarehouseGoodsController goods,
+                SalesSpecController sales,WarehouseLocationsController racks){
+            return new SelectionReviewController(db,auth,goods,sales,racks,
+                    new com.lue.erp.images.ImageAssetService(db,auth,new ObjectMapper(),null,null));
+        }
         @Bean WarehouseGoodsController controller(JdbcTemplate jdbc,AuthService auth){return new WarehouseGoodsController(jdbc,auth,new ObjectMapper());}
     }
 
@@ -529,6 +534,70 @@ class WarehouseGoodsAcceptanceTest {
             assertEquals(1,items(review.inspect(id,admin).data(),"history").size());
             db.update("UPDATE shop_sku_mappings SET review_version=review_version+1 WHERE id=?",a);
             for(var row:items(review.inspect(id,admin).data(),"shops"))assertEquals(0,((Number)row.get("checked")).intValue());
+        });
+    }
+
+    @Test void failedSelectionReviewRollsBackNumberAndSku(){
+        var review=context.getBean(SelectionReviewController.class);
+        long cat=db.queryForObject("SELECT id FROM goods_categories WHERE code='TZ'",Long.class);
+        long next=db.queryForObject("SELECT next_number FROM goods_categories WHERE id=?",Long.class,cat);
+        var before=db.queryForList("SELECT id FROM skus ORDER BY id");
+        db.update("""
+            INSERT INTO selection_candidates(source_url,source_key,title,category_id,purchase_price,status,owner_id,updated_by)
+            VALUES ('https://example.org/rollback','rollback41','test',?,1,'READY',1,1)
+            """,cat);
+        long id=db.queryForObject("SELECT id FROM selection_candidates WHERE source_key='rollback41'",Long.class);
+        try{
+            db.update("INSERT INTO selection_specs VALUES (?,0,'1Roll',1)",id);
+            db.update("INSERT INTO selection_shops VALUES (?,1),(?,2)",id,id);
+            var bad=new SelectionReviewController.Review(0,"APPROVE","",1L,"卷","JIT",
+                    List.of(new SalesSpecController.Shop(1,"A"),new SalesSpecController.Shop(2,"A")));
+            assertThrows(IllegalArgumentException.class,()->review.review(id,bad,admin,request));
+            assertEquals(next,db.queryForObject("SELECT next_number FROM goods_categories WHERE id=?",Long.class,cat));
+            assertEquals(before,db.queryForList("SELECT id FROM skus ORDER BY id"));
+            assertEquals("READY",db.queryForObject("SELECT status FROM selection_candidates WHERE id=?",String.class,id));
+        }finally{
+            db.update("DELETE FROM selection_specs WHERE candidate_id=?",id);
+            db.update("DELETE FROM selection_shops WHERE candidate_id=?",id);
+            db.update("DELETE FROM selection_candidates WHERE id=?",id);
+        }
+    }
+
+    @Test void selectionReviewCreatesOneSharedGoodsRecord(){
+        var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var desk=new SelectionController(db,context.getBean(AuthService.class));
+            var review=context.getBean(SelectionReviewController.class);
+            var cat=controller.category(Map.of("code","XPQ","name","Review"),admin,request).data().get("id");
+            var category=((Number)cat).longValue();
+            context.getBean(WarehouseLocationsController.class).rackPlan(
+                new RackPlan(1,"RC","XPQ-A","XPQ",1,1,List.of(1),false,false),true,admin,request);
+            db.update("INSERT INTO image_assets(source_type,object_key,created_by) VALUES('UPLOAD','test41',1)");
+            long asset=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+            var specs=List.of(new SelectionController.Spec("1Roll",BigDecimal.ONE),new SelectionController.Spec("2Rolls",BigDecimal.valueOf(2)));
+            for(int n=1;n<=2;n++){
+                String url="https://detail.1688.com/offer/777777"+n+".html";
+                desk.add(new SelectionController.Batch(List.of(url)),admin);
+                long id=db.queryForObject("SELECT id FROM selection_candidates WHERE source_url=?",Long.class,url);
+                for(int rev:List.of(0,2)){
+                    desk.save(id,new SelectionController.Draft(rev,"贴纸","Stickers",category,"500 贴",new BigDecimal("2.25"),"","SUBMIT",
+                        specs,List.of(1L,2L),List.of(new SelectionController.Photo(asset,"REFERENCE"),new SelectionController.Photo(asset,"FINAL"))),admin);
+                    if(rev==0)review.review(id,new SelectionReviewController.Review(1,"RETURN","改标题",null,null,null,null),admin,request);
+                }
+                var input=new SelectionReviewController.Review(3,"APPROVE","",1L,"卷","JIT",
+                    List.of(new SalesSpecController.Shop(1,"A"),new SalesSpecController.Shop(2,"B")));
+                assertThrows(AccessDeniedException.class,()->review.review(id,input,denied,request));
+                var result=review.review(id,input,admin,request).data();
+                assertEquals("XPQ-000"+n,result.get("goodsCode"));
+                assertEquals(n==1,result.get("assigned"));
+                assertThrows(IllegalArgumentException.class,()->review.review(id,input,admin,request));
+                assertEquals(2,items(desk.details(id,admin).data(),"reviews").size());
+                assertEquals(4,db.queryForObject("SELECT COUNT(*) FROM shop_sku_mappings WHERE platform_sku LIKE ?",Integer.class,"%-XPQ-000"+n+"-%"));
+                assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM image_asset_links WHERE object_type='WAREHOUSE_GOODS' AND object_id=? AND is_primary=TRUE",Integer.class,result.get("goodsId")));
+                assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_balances WHERE warehouse_goods_id=?",Integer.class,result.get("goodsId")));
+            }
+            assertEquals(1L,desk.list("XPQ","PENDING_BIN",1,admin).data().get("total"));
         });
     }
 
