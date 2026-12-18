@@ -57,7 +57,7 @@ public class ShopSkuMappingService {
         current.putAll(value);validate(current,false);
         if(!previous.equals(current.get("platformSku")) || !shop.equals(String.valueOf(current.get("shopId"))))
             PlatformSkuRegistry.reserve(jdbc,current.get("shopId"),current.get("platformSku"));
-        int changed=jdbc.update("UPDATE shop_sku_mappings SET shop_id=?,platform_sku=?,platform_product_id=?,platform_product_name=?,sku_id=?,default_order_mode=?,status=? WHERE id=? AND is_deleted=FALSE",
+        int changed=jdbc.update("UPDATE shop_sku_mappings SET review_version=review_version+1,shop_id=?,platform_sku=?,platform_product_id=?,platform_product_name=?,sku_id=?,default_order_mode=?,status=? WHERE id=? AND is_deleted=FALSE",
             current.get("shopId"),current.get("platformSku"),current.get("platformProductId"),current.get("platformProductName"),current.get("skuId"),current.get("defaultOrderMode"),current.get("status"),id);
         if(changed==0)throw new IllegalArgumentException("映射不存在或已删除");
         audit(actor,request,"shop_sku_mapping.update",id,value);
@@ -65,7 +65,7 @@ public class ShopSkuMappingService {
 
     @Transactional
     public void deactivate(long id, AuthUser actor, HttpServletRequest request) {
-        int changed=jdbc.update("UPDATE shop_sku_mappings SET status='INACTIVE' WHERE id=? AND is_deleted=FALSE AND status='ACTIVE'",id);
+        int changed=jdbc.update("UPDATE shop_sku_mappings SET review_version=review_version+1,status='INACTIVE' WHERE id=? AND is_deleted=FALSE AND status='ACTIVE'",id);
         if(changed==0){Integer exists=jdbc.queryForObject("SELECT COUNT(*) FROM shop_sku_mappings WHERE id=? AND is_deleted=FALSE",Integer.class,id);if(exists==null||exists==0)throw new IllegalArgumentException("映射不存在或已删除");}
         audit(actor,request,"shop_sku_mapping.deactivate",id,Map.of("status","INACTIVE"));
     }

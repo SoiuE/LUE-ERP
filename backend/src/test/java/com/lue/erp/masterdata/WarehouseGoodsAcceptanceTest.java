@@ -506,6 +506,32 @@ class WarehouseGoodsAcceptanceTest {
         tx.executeWithoutResult(status->com.lue.erp.mapping.PlatformSkuRegistry.reserve(db,2L,"B-TZ-0001-1Roll"));
     }
 
+    @Test void releaseCheckIsPerShopAndRejectsOutdatedEvidence(){
+        var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            long g=goods("Review"),s=sku();
+            version(s,List.of(line(g,"1",null)),"review version");
+            db.update("INSERT INTO goods_retirements(goods_id,reason,started_by) VALUES(?,'test',1)",g);
+            long id=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+            db.update("INSERT INTO shop_sku_mappings(shop_id,sku_id,platform_sku,status) VALUES(1,?,'A-review38','INACTIVE'),(2,?,'B-review38','ACTIVE')",s,s);
+            long a=db.queryForObject("SELECT id FROM shop_sku_mappings WHERE platform_sku='A-review38'",Long.class);
+            long b=db.queryForObject("SELECT id FROM shop_sku_mappings WHERE platform_sku='B-review38'",Long.class);
+            var review=new com.lue.erp.warehouse.RetirementReview(db,context.getBean(AuthService.class));
+            assertThrows(AccessDeniedException.class,()->review.inspect(id,denied));
+            var data=review.inspect(id,admin).data();
+            assertEquals(2,items(data,"shops").size());
+            assertTrue(data.get("blocks").toString().contains("SKU 组成"));
+            var proof=new com.lue.erp.warehouse.RetirementReview.Proof(a,0,0,true,"confirmed");
+            assertThrows(IllegalArgumentException.class,()->review.record(id,new com.lue.erp.warehouse.RetirementReview.Proof(b,0,0,true,"active"),admin));
+            review.record(id,proof,admin);
+            assertThrows(IllegalArgumentException.class,()->review.record(id,proof,admin));
+            assertEquals(1,items(review.inspect(id,admin).data(),"history").size());
+            db.update("UPDATE shop_sku_mappings SET review_version=review_version+1 WHERE id=?",a);
+            for(var row:items(review.inspect(id,admin).data(),"shops"))assertEquals(0,((Number)row.get("checked")).intValue());
+        });
+    }
+
     @Test void multipleSkusShareGoodsAndOneSkuExpandsSeveralGoods() {
         long cup=goods("Cup"),accessory=goods("Accessory"),replacement=goods("Alternative cup");
         long a=sku(),b=sku();

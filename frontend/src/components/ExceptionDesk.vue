@@ -105,6 +105,7 @@
               <div v-if="row.reviewedBy">{{row.reviewNote}} · 用户 {{row.reviewedBy}} · {{row.reviewedAt}}</div>
             </template></el-table-column>
             <el-table-column v-if="retire" width="160" label="复核"><template #default="{row}">
+              <el-button v-if="row.status!=='CANCELLED'" link type="primary" @click="review?.show(row.id)">释放核查</el-button>
               <template v-if="row.status==='MOVING'">
                 <el-button link type="primary" :disabled="!!Number(row.original)||!!Number(row.waiting)" @click="changeRetirement(row,'CLEAR')">原位已清空</el-button>
                 <el-button link @click="changeRetirement(row,'CANCEL')">撤销</el-button>
@@ -151,11 +152,14 @@
       </template>
     </div>
   </el-dialog>
+  <RetirementReview v-if="retire" ref="review"/>
 </template>
 <script setup lang="ts">
 import {computed,ref,watch} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import {api} from '../api'
+import RetirementReview from './RetirementReview.vue'
+const review=ref<InstanceType<typeof RetirementReview>>()
 type Source={kind:string,origin:number,goods:number,product:string,stage:string,code:string,qty:number}
 type Bin={id:number,code:string,zone:string,occupied:number|null,lastGoods:number|null,room:number}
 type Data={retirements:any[],reservations:Hold[],changes:Record<string,unknown>[],wrong:Record<string,unknown>[],sources:Source[],targets:Bin[],routes:Record<string,string[]>,history:Record<string,unknown>[]}
