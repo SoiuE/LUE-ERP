@@ -56,6 +56,76 @@ public class ExceptionController {
         GROUP BY l.id,l.zone_code,l.location_code,l.scan_code,l.capacity_qty ORDER BY l.location_code
         """;
 
+    private static final String FREE_SOURCES="SELECT rawsrc.*,rawsrc.qty-COALESCE((SELECT SUM(x.quantity) FROM exception_reservations x "
+        +"WHERE x.warehouse_id=? AND x.status='OPEN' AND x.origin_kind=rawsrc.kind AND x.origin_id=rawsrc.origin),0) freeQty FROM ("+SOURCES+") rawsrc";
+
+    private String validateTarget(long w,long goods,long to,String zone,BigDecimal q,String scan){
+        check(!db.queryForList("SELECT id FROM warehouse_locations WHERE warehouse_id=? AND id=? FOR UPDATE",w,to).isEmpty(),"库位不属于当前仓库");
+        BinCapacity.requireRoom(db,w,to,q);
+        var row=db.queryForList(TARGETS,w).stream().filter(r->id(r.get("id"))==to&&zone.equals(r.get("zone"))).findFirst()
+            .orElseThrow(()->new IllegalArgumentException("目标区域、容量或任务已变化"));
+        check("DS".equals(zone)||row.get("occupied")==null||(id(row.get("occupied"))==goods&&id(row.get("lastGoods"))==goods),"隔离箱禁止混放不同货品");
+        check(scan==null||scan.isBlank()||row.get("scan").equals(scan.trim()),"目标扫码不符");
+        return row.get("code").toString();
+    }
+
+    @PostMapping("/reserve") @Transactional(isolation=Isolation.READ_COMMITTED)
+    public ApiResponse<Map<String,Object>> reserve(@RequestBody Action a,@AuthenticationPrincipal AuthUser user){
+        check(a.target()!=null&&!a.exchange(),"请选择入库目标");
+        return execute(a,user,true,null);
+    }
+
+    public record Decision(long warehouseId,int revision,Long target,String reason,String scan){}
+
+    @PostMapping("/reservations/{reservationId}/{operation}") @Transactional(isolation=Isolation.READ_COMMITTED)
+    public ApiResponse<Map<String,Object>> decide(@PathVariable long reservationId,@PathVariable String operation,
+             @RequestBody Decision input,@AuthenticationPrincipal AuthUser user){
+        auth.requirePermission(user.id(),"warehouse.location_stock.view");
+        auth.requirePermission(user.id(),"warehouse.exceptions.process");
+        long w=input.warehouseId();
+        db.queryForList("SELECT id FROM warehouses WHERE id=? FOR UPDATE",w);
+        var rows=db.queryForList("SELECT * FROM exception_reservations WHERE id=? AND warehouse_id=? FOR UPDATE",reservationId,w);
+        check(rows.size()==1,"预留记录不存在");
+        var r=rows.get(0);
+        String kind=r.get("origin_kind").toString(),zone=r.get("destination").toString();
+        if("SWAP".equals(kind))auth.requirePermission(user.id(),"warehouse.goods.receive");
+        check(input.revision()==id(r.get("revision")),"目标已被调整，请刷新核对新位置");
+        if("confirm".equals(operation)&&"DONE".equals(r.get("status")))return ApiResponse.ok(Map.of("id",r.get("document_id")));
+        if("cancel".equals(operation)&&"CANCELLED".equals(r.get("status")))return ApiResponse.ok(Map.of("id",reservationId));
+        check("OPEN".equals(r.get("status")),"任务已关闭");
+        long current=id(r.get("target_id")),goods=id(r.get("goods_id"));
+        BigDecimal q=decimal(r.get("quantity"));
+        if("move".equals(operation)){
+            check(input.target()!=null&&input.target()!=current,"请选择其他位置");
+            check(input.reason()!=null&&!input.reason().isBlank()&&input.reason().length()<=500,"请填写改位原因，最多 500 字");
+            String code=validateTarget(w,goods,input.target(),zone,q,null);
+            check(db.update("""
+                UPDATE warehouse_location_task_claims SET location_id=? WHERE task_type='EXCEPTION' AND source_type='RESERVATION'
+                AND source_id=? AND location_id=? AND status='OPEN'
+                """,input.target(),reservationId,current)==1,"原预留已失效");
+            db.update("INSERT INTO exception_relocations(reservation_id,revision,old_code,new_code,reason,operator_id) VALUES(?,?,?,?,?,?)",
+                reservationId,input.revision()+1,r.get("target_code"),code,input.reason().trim(),user.id());
+            db.update("UPDATE exception_reservations SET target_id=?,target_code=?,revision=revision+1 WHERE id=?",input.target(),code,reservationId);
+            return ApiResponse.ok(Map.of("id",reservationId));
+        }
+        boolean confirm="confirm".equals(operation);
+        check(confirm||"cancel".equals(operation),"操作无效");
+        String state=confirm?"DONE":"CANCELLED";
+        check(db.update("""
+            UPDATE warehouse_location_task_claims SET status=?,closed_at=NOW(),closed_by=? WHERE task_type='EXCEPTION'
+            AND source_type='RESERVATION' AND source_id=? AND location_id=? AND status='OPEN'
+            """,state,user.id(),reservationId,current)==1,"预留占用已变化");
+        db.update("UPDATE exception_reservations SET status=?,closed_at=NOW(6),closed_by=? WHERE id=?",state,user.id(),reservationId);
+        if(!confirm)return ApiResponse.ok(Map.of("id",reservationId));
+        var a=new Action(w,kind,id(r.get("origin_id")),zone,current,q,(String)r.get("reference_no"),(String)r.get("reason"),
+            (String)r.get("request_key"),input.scan(),(String)r.get("tracking_no"),false);
+        var result=execute(a,user,false,r);
+        db.update("UPDATE exception_reservations SET document_id=? WHERE id=?",result.data().get("id"),reservationId);
+        db.update("UPDATE warehouse_location_task_claims SET stock_document_id=? WHERE task_type='EXCEPTION' AND source_type='RESERVATION' AND source_id=?",
+            result.data().get("id"),reservationId);
+        return result;
+    }
+
     @GetMapping
     public ApiResponse<Map<String,Object>> list(@RequestParam long warehouseId,@AuthenticationPrincipal AuthUser user){
         auth.requirePermission(user.id(),"warehouse.location_stock.view");
@@ -71,8 +141,8 @@ public class ExceptionController {
             LEFT JOIN purchase_receipts r ON r.id=e.receipt_link LEFT JOIN purchase_orders p ON p.id=r.purchase_order_id
             JOIN warehouse_goods g ON g.id=d.warehouse_goods_id WHERE d.warehouse_id=? ORDER BY d.id DESC LIMIT 500
             """,w);
-        var sources=db.queryForList("SELECT s.*,g.goods_code product,g.goods_name name FROM ("+SOURCES+
-            ") s JOIN warehouse_goods g ON g.id=s.goods WHERE s.qty>0 ORDER BY s.kind,s.origin DESC",w,w,w,w);
+        var sources=db.queryForList("SELECT s.kind,s.origin,s.stage,s.goods,s.loc,s.code,s.freeQty qty,g.goods_code product,g.goods_name name FROM ("+FREE_SOURCES+
+            ") s JOIN warehouse_goods g ON g.id=s.goods WHERE s.freeQty>0 ORDER BY s.kind,s.origin DESC",w,w,w,w,w);
         var wrong=db.queryForList("""
             SELECT a.id,a.batch_no batch,p.po_no po,s.supplier_name supplier,g.goods_code product,
                    a.location_code code,a.quantity qty,a.description,a.tracking_no tracking,a.returned_at returnedAt,
@@ -82,7 +152,20 @@ public class ExceptionController {
             JOIN purchase_orders p ON p.id=i.purchase_order_id JOIN suppliers s ON s.id=p.supplier_id
             JOIN warehouse_goods g ON g.id=i.warehouse_goods_id WHERE a.warehouse_id=? ORDER BY a.tracking_no IS NULL DESC,a.id DESC
             """,w);
-        return ApiResponse.ok(Map.of("wrong",wrong,"sources",sources,"targets",db.queryForList(TARGETS,w),"history",history,"routes",ROUTES));
+        var reservations=db.queryForList("""
+            SELECT r.id,r.origin_kind kind,r.origin_id origin,r.destination zone,r.target_code code,r.target_id target,
+                   r.goods_id goods,g.goods_code product,r.source_code sourceCode,r.revision,r.quantity qty,r.status,
+                   r.reference_no ref,r.reason,r.created_by creator,r.closed_by closer,r.document_id documentId,r.created_at createdAt
+            FROM exception_reservations r JOIN warehouse_goods g ON g.id=r.goods_id
+            WHERE r.warehouse_id=? ORDER BY r.status='OPEN' DESC,r.id DESC
+            """,w);
+        var changes=db.queryForList("""
+            SELECT m.reservation_id reservationId,m.old_code oldCode,m.new_code newCode,m.reason,m.operator_id operatorId,
+                   m.created_at createdAt,g.goods_code product
+            FROM exception_relocations m JOIN exception_reservations r ON r.id=m.reservation_id JOIN warehouse_goods g ON g.id=r.goods_id
+            WHERE r.warehouse_id=? ORDER BY m.created_at DESC LIMIT 500
+            """,w);
+        return ApiResponse.ok(Map.of("reservations",reservations,"changes",changes,"wrong",wrong,"sources",sources,"targets",db.queryForList(TARGETS,w),"history",history,"routes",ROUTES));
     }
 
     public record Action(long warehouseId,String kind,long origin,String destination,Long target,BigDecimal quantity,
@@ -98,6 +181,10 @@ public class ExceptionController {
 
     @PostMapping @Transactional(isolation=Isolation.READ_COMMITTED)
     public ApiResponse<Map<String,Object>> process(@RequestBody Action a,@AuthenticationPrincipal AuthUser user){
+        return execute(a,user,false,null);
+    }
+
+    private ApiResponse<Map<String,Object>> execute(Action a,AuthUser user,boolean planning,Map<String,Object> reservation){
         auth.requirePermission(user.id(),"warehouse.location_stock.view");
         auth.requirePermission(user.id(),"warehouse.exceptions.process");
         long w=a.warehouseId();
@@ -115,18 +202,26 @@ public class ExceptionController {
         check(a.reason()!=null&&!a.reason().isBlank()&&a.reason().length()<=500&&a.ref()!=null&&!a.ref().isBlank()&&a.ref().length()<=120,
             "请填写原因和来源单号，寄回时填写退货单号及物流单号");
         check(!db.queryForList("SELECT id FROM warehouses WHERE id=? AND status='ACTIVE' FOR UPDATE",w).isEmpty(),"仓库已停用");
+        if(reservation==null){
+            var previous=db.queryForList("""
+                SELECT id FROM exception_reservations WHERE request_key=? AND warehouse_id=? AND created_by=? AND status='OPEN'
+                AND origin_kind=? AND origin_id=? AND destination=? AND target_id=? AND quantity=? AND reference_no=? AND reason=? AND tracking_no<=>?
+                """,a.requestKey(),w,user.id(),a.kind(),a.origin(),zone,a.target(),q,a.ref(),a.reason(),tracking);
+            if(planning&&!previous.isEmpty())return ApiResponse.ok(previous.get(0));
+            check(db.queryForList("SELECT id FROM exception_reservations WHERE request_key=?",a.requestKey()).isEmpty(),"该操作已生成预留，请刷新");
+        }
         var prior=db.queryForList("""
             SELECT d.id FROM exception_actions e JOIN warehouse_goods_stock_documents d ON d.id=e.document_id
             WHERE e.request_key=? AND d.warehouse_id=? AND d.operator_id=? AND e.origin_kind=? AND e.origin_id=?
             AND e.destination=? AND d.target_location_id<=>? AND d.quantity=? AND e.reference_no=? AND d.reason=? AND e.tracking_no<=>? AND e.exchange_expected=?
             """,a.requestKey(),w,user.id(),a.kind(),a.origin(),zone,a.target(),q,a.ref(),a.reason(),tracking,a.exchange());
-        if(!prior.isEmpty())return ApiResponse.ok(prior.get(0));
+        if(!planning&&!prior.isEmpty())return ApiResponse.ok(prior.get(0));
         check(db.queryForList("SELECT document_id FROM exception_actions WHERE request_key=?",a.requestKey()).isEmpty(),"请求内容已变化，请刷新");
-        var rows=db.queryForList("SELECT * FROM ("+SOURCES+") s WHERE kind=? AND origin=?",w,w,w,w,a.kind(),a.origin());
+        var rows=db.queryForList("SELECT * FROM ("+FREE_SOURCES+") s WHERE kind=? AND origin=?",w,w,w,w,w,a.kind(),a.origin());
         check(rows.size()==1,"来源已失效");
         var src=rows.get(0);
         String stage=src.get("stage").toString();
-        check(ROUTES.getOrDefault(stage,List.of()).contains(zone)&&decimal(src.get("qty")).compareTo(q)>=0,"不允许的流转或来源数量不足");
+        check(ROUTES.getOrDefault(stage,List.of()).contains(zone)&&decimal(src.get("freeQty")).compareTo(q)>=0,"不允许的流转或来源数量不足");
         long goods=id(src.get("goods"));
         Long from=(Long)src.get("loc"),to=a.target();
         check(exit==(to==null),"请核对目标位置");
@@ -140,13 +235,21 @@ public class ExceptionController {
                 """,w,from,source,stage,stage);
             check(!locked.isEmpty()&&db.queryForList("SELECT id FROM warehouse_location_task_claims WHERE location_id=? AND status='OPEN' FOR UPDATE",from).isEmpty(),"来源有未结任务或已变化");
         }
-        if(to!=null){
-            BinCapacity.requireRoom(db,w,to,q);
-            var row=db.queryForList(TARGETS,w).stream().filter(r->id(r.get("id"))==to&&zone.equals(r.get("zone"))).findFirst()
-                .orElseThrow(()->new IllegalArgumentException("目标区域、容量或任务已变化"));
-            check("DS".equals(zone)||row.get("occupied")==null||(id(row.get("occupied"))==goods&&id(row.get("lastGoods"))==goods),"隔离箱禁止混放不同货品");
-            target=row.get("code").toString();
-            check(a.scan()==null||a.scan().isBlank()||row.get("scan").equals(a.scan().trim()),"目标扫码不符");
+        if(to!=null)target=validateTarget(w,goods,to,zone,q,a.scan());
+        if(reservation!=null)check(id(reservation.get("goods_id"))==goods&&source.equals(reservation.get("source_code"))
+            &&target.equals(reservation.get("target_code")),"货品或地址已改变，请取消旧预留");
+        if(planning){
+            db.update("""
+                INSERT INTO exception_reservations(warehouse_id,request_key,origin_kind,origin_id,goods_id,source_code,
+                    destination,target_id,target_code,quantity,reference_no,reason,tracking_no,created_by)
+                VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,w,a.requestKey(),a.kind(),a.origin(),goods,source,zone,to,target,q,a.ref(),a.reason(),tracking,user.id());
+            long task=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+            db.update("""
+                INSERT INTO warehouse_location_task_claims(warehouse_id,location_id,task_type,source_type,source_id,planned_qty)
+                VALUES(?,?,'EXCEPTION','RESERVATION',?,?)
+                """,w,to,task,q);
+            return ApiResponse.ok(Map.of("id",task));
         }
         var costs=db.queryForList("SELECT * FROM warehouse_goods_costs WHERE warehouse_id=? AND warehouse_goods_id=? FOR UPDATE",w,goods);
         check(!costs.isEmpty()&&"ACTUAL".equals(costs.get(0).get("cost_status")),"请先核定货品成本");

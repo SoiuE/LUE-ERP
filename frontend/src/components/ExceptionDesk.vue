@@ -4,13 +4,56 @@
     <div v-loading="busy">
       <el-radio-group v-model="mode" @change="reset">
         <el-radio-button value="CASE">待处理批次</el-radio-button>
+        <el-radio-button value="HOLD">预留单 ({{count}})</el-radio-button>
+        <el-radio-button value="MOVES">改位记录</el-radio-button>
         <el-radio-button value="BIN">库存隔离</el-radio-button>
         <el-radio-button value="ORDER">平台退回</el-radio-button>
         <el-radio-button value="SWAP">换货复验</el-radio-button><el-radio-button value="WRONG">供应商错发</el-radio-button><el-radio-button value="LOG">处理记录</el-radio-button>
       </el-radio-group>
       <el-button style="margin-left:12px" @click="load">刷新</el-button>
       <el-input v-model="query" clearable placeholder="筛选货品、库位、原单或批次" style="margin:14px 0"/>
-      <el-table v-if="mode==='WRONG'" :data="wrongRows" height="50vh" stripe>
+      <template v-if="mode==='HOLD'">
+        <p>预留期间独占目标箱，库存仍在原处。确认时重新核对来源和数量。需要分批放置时，请按每次实放量分别预留。</p>
+        <el-checkbox v-model="showClosed">显示已完成和已取消</el-checkbox>
+        <el-table :data="holds" height="46vh" stripe row-key="id">
+          <el-table-column prop="id" label="预留单" width="76"/>
+          <el-table-column label="来源" min-width="160"><template #default="{row}">{{originNames[row.kind]}} #{{row.origin}}<div>{{row.sourceCode}}</div></template></el-table-column>
+          <el-table-column label="货品 / 件数" min-width="145"><template #default="{row}"><b>{{row.product}}</b> × {{Number(row.qty)}}</template></el-table-column>
+          <el-table-column label="目标位置" min-width="145"><template #default="{row}">{{names[row.zone]}}<div><b>{{row.code}}</b></div></template></el-table-column>
+          <el-table-column label="单号 / 原因" min-width="130"><template #default="{row}">{{row.ref}}<div>{{row.reason}}</div></template></el-table-column>
+          <el-table-column label="状态" min-width="110"><template #default="{row}">{{row.status==='OPEN'?'待放置':row.status==='DONE'?'已记账 #'+row.documentId:'已取消'}}</template></el-table-column>
+          <el-table-column v-if="manage" label="操作" width="265" fixed="right">
+            <template #default="{row}">
+              <template v-if="row.status==='OPEN'&&(row.kind!=='SWAP'||receive)">
+                <el-input v-model.trim="row.scan" placeholder="扫目标码后回车，或手动确认" @keyup.enter="row.scan&&decide(row,'confirm')"/>
+                <el-button link type="primary" @click="decide(row,'confirm')">确认实放</el-button>
+                <el-button link @click="relocate(row)">改位</el-button>
+                <el-button link type="danger" @click="decide(row,'cancel')">取消预留</el-button>
+              </template>
+            </template>
+          </el-table-column>
+        </el-table>
+        <el-dialog v-model="moving" append-to-body title="调整预留位置" width="min(460px,95vw)">
+          <p>{{selected?.product}} × {{selected?.qty}} · 原位置 {{selected?.code}}</p>
+          <el-select v-model="replacement" filterable placeholder="选择同区目标位置">
+            <el-option v-for="b in alternatives" :key="b.id" :value="b.id" :label="b.code+' · 余 '+Number(b.room)"/>
+          </el-select>
+          <p v-if="!alternatives.length">本区没有可容纳整批的其他位置。</p>
+          <el-input style="margin-top:14px" v-model.trim="moveReason" type="textarea" maxlength="500" placeholder="必填改位原因"/>
+          <template #footer><el-button @click="moving=false">返回</el-button>
+            <el-button type="primary" :loading="busy" :disabled="!replacement||!moveReason" @click="selected&&decide(selected,'move')">保存改位</el-button></template>
+        </el-dialog>
+      </template>
+      <el-table v-else-if="mode==='MOVES'" :data="changes" height="46vh" stripe>
+        <el-table-column prop="reservationId" label="预留单" width="80"/>
+        <el-table-column prop="product" label="货品"/>
+        <el-table-column prop="oldCode" label="原位置"/>
+        <el-table-column prop="newCode" label="新位置"/>
+        <el-table-column prop="reason" label="改位原因"/>
+        <el-table-column prop="operatorId" label="操作人 ID"/>
+        <el-table-column prop="createdAt" label="操作时间" min-width="180"/>
+      </el-table>
+      <el-table v-else-if="mode==='WRONG'" :data="wrongRows" height="50vh" stripe>
         <el-table-column prop="po" label="采购单" min-width="155"/>
         <el-table-column prop="supplier" label="供应商" min-width="110"/>
         <el-table-column prop="batch" label="到货批次" min-width="155"/>
@@ -72,7 +115,8 @@
             <el-form-item label="原因及改位说明"><el-input v-model.trim="reason" maxlength="500"/></el-form-item>
           </div>
           <p v-if="!exit&&!target">请先在库位档案建立对应区域的库位并设置容量，或减少本次数量。隔离箱只放同一货品。</p>
-          <el-button :type="exit?'danger':'primary'" :disabled="!zone||(!exit&&!target)||!qty||!reason||!reference||((zone==='SEND'||mode==='SWAP')&&!tracking)" @click="submit">{{exit?'确认出库':'确认已放置'}}</el-button>
+          <el-button v-if="!exit" :disabled="!zone||!target||!qty||!reason||!reference||(mode==='SWAP'&&!tracking)" @click="submit(true)">先预留位置</el-button>
+          <el-button :type="exit?'danger':'primary'" :disabled="!zone||(!exit&&!target)||!qty||!reason||!reference||((zone==='SEND'||mode==='SWAP')&&!tracking)" @click="submit(false)">{{exit?'确认出库':'确认已放置'}}</el-button>
         </el-form>
       </template>
     </div>
@@ -84,7 +128,7 @@ import {ElMessage,ElMessageBox} from 'element-plus'
 import {api} from '../api'
 type Source={kind:string,origin:number,goods:number,product:string,stage:string,code:string,qty:number}
 type Bin={id:number,code:string,zone:string,occupied:number|null,lastGoods:number|null,room:number}
-type Data={wrong:Record<string,unknown>[],sources:Source[],targets:Bin[],routes:Record<string,string[]>,history:Record<string,unknown>[]}
+type Data={reservations:Hold[],changes:Record<string,unknown>[],wrong:Record<string,unknown>[],sources:Source[],targets:Bin[],routes:Record<string,string[]>,history:Record<string,unknown>[]}
 const props=defineProps<{warehouseId?:number,manage:boolean,outbound:boolean,receive:boolean}>()
 const emit=defineEmits(['changed'])
 const names:Record<string,string>={SWAP:'待复验',GOODS:'可用',PENDING:'待上架',RETURN:'已发货',CC:'残次隔离',TG:'待退供应商',PT:'平台待检',TT:'淘汰隔离',DS:'合格待上架',SEND:'寄回供应商',SCRAP:'报废出库'}
@@ -95,6 +139,30 @@ const tracking=ref(''),exchange=ref(false)
 const canAct=computed(()=>props.manage&&(mode.value!=='SWAP'||props.receive))
 const zone=ref(''),target=ref<number>(),qty=ref(1),reason=ref(''),reference=ref(''),scan=ref('')
 const matches=(row:object)=>Object.values(row).join(' ').toLowerCase().includes(query.value.trim().toLowerCase())
+type Hold={id:number,kind:string,zone:string,revision:number,goods:number,product:string,qty:number,code:string,status:string,scan?:string}
+const showClosed=ref(false),moving=ref(false),selected=ref<Hold>(),replacement=ref<number>(),moveReason=ref('')
+const holds=computed(()=>data.value?.reservations.filter(r=>(showClosed.value||r.status==='OPEN')&&matches(r))||[])
+const changes=computed(()=>data.value?.changes.filter(matches)||[])
+const count=computed(()=>data.value?.reservations.filter(r=>r.status==='OPEN').length||0)
+const alternatives=computed(()=>data.value?.targets.filter(b=>b.zone===selected.value?.zone&&Number(b.room)>=Number(selected.value?.qty)&&
+  (b.zone==='DS'||b.occupied==null||(b.occupied===selected.value?.goods&&b.lastGoods===selected.value?.goods)))||[])
+function relocate(row:Hold){
+  selected.value=row;replacement.value=undefined;moveReason.value='';moving.value=true
+}
+async function decide(row:Hold,operation:'confirm'|'cancel'|'move'){
+  if(busy.value)return
+  const body=JSON.stringify({warehouseId:props.warehouseId,revision:row.revision,target:replacement.value,reason:moveReason.value,scan:row.scan})
+  if(operation==='cancel'||(operation==='confirm'&&!row.scan)){
+    try{await ElMessageBox.confirm(row.product+' × '+Number(row.qty)+' → '+row.code,operation==='cancel'?'确认未放置并取消预留？':'确认已按数量放好并记账？')}catch{return}
+  }
+  busy.value=true
+  try{
+    await api(root+'/reservations/'+row.id+'/'+operation,{method:'POST',body})
+    moving.value=false
+    ElMessage.success(operation==='move'?'已改位，请核对新位置':operation==='confirm'?'实放已记账':'预留已释放')
+    emit('changed');await load()
+  }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
 const sources=computed(()=>data.value?.sources.filter(s=>s.kind===mode.value&&matches(s))||[])
 const wrongRows=computed(()=>data.value?.wrong.filter(matches)||[])
 async function sendBack(row:any){
@@ -118,7 +186,7 @@ const bins=computed(()=>(data.value?.targets||[]).filter(b=>b.zone===zone.value&
 watch(bins,()=>{target.value=bins.value[0]?.id;scan.value=''})
 watch(target,()=>scan.value='')
 watch(query,()=>src.value=undefined)
-watch(()=>props.warehouseId,()=>{open.value=false;data.value=undefined})
+watch(()=>props.warehouseId,()=>{moving.value=false;open.value=false;data.value=undefined})
 let key=''
 function reset(){src.value=undefined;query.value=''}
 function choose(s:Source){
@@ -132,17 +200,17 @@ async function load(){
   try{data.value=await api<Data>(root+'?warehouseId='+props.warehouseId)}
   catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
-async function submit(){
+async function submit(planning:boolean){
   if(!src.value||busy.value)return
   const body=JSON.stringify({warehouseId:props.warehouseId,kind:src.value.kind,origin:src.value.origin,destination:zone.value,
-    tracking:tracking.value,exchange:zone.value==='SEND'&&exchange.value,target:exit.value?null:target.value,quantity:qty.value,ref:reference.value,reason:reason.value,scan:scan.value,requestKey:key})
+    tracking:tracking.value,exchange:zone.value==='SEND'&&exchange.value,target:exit.value?null:target.value,quantity:qty.value,ref:reference.value,reason:reason.value,scan:planning?null:scan.value,requestKey:key})
   const label=zone.value==='SEND'?(exchange.value?'退回换货':'仅退货')+' · '+tracking.value+' · 扣减库存和成本':exit.value?'将扣减库存和成本':bins.value.find(b=>b.id===target.value)?.code
-  try{await ElMessageBox.confirm(src.value.product+' × '+qty.value+' → '+names[zone.value]+' · '+label+'，确认实物已处理？','核对处理单')}catch{return}
+  try{await ElMessageBox.confirm(src.value.product+' × '+qty.value+' → '+names[zone.value]+' · '+label+(planning?'，预留整箱，暂不记账？':'，确认实物已处理？'),'核对处理单')}catch{return}
   busy.value=true
   try{
-    const result=await api<{id:number}>(root,{method:'POST',body})
-    ElMessage.success('已记账，处理单 #'+result.id)
-    emit('changed');mode.value=mode.value==='SWAP'||(zone.value==='SEND'&&exchange.value)?'SWAP':'CASE';await load()
+    const result=await api<{id:number}>(planning?root+'/reserve':root,{method:'POST',body})
+    ElMessage.success((planning?'已生成预留单 #':'已记账，处理单 #')+result.id)
+    emit('changed');mode.value=planning?'HOLD':mode.value==='SWAP'||(zone.value==='SEND'&&exchange.value)?'SWAP':'CASE';await load()
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
 </script>
