@@ -27,7 +27,7 @@
       </template></el-table-column>
       <el-table-column label="货品 / 主位" min-width="148"><template #default="{row}">
         <b>{{row.goodsCode||'—'}}</b>
-        <div v-if="row.goodsCode">{{row.warehouseName}} · {{Number(row.pendingBin)?'待分配':'已绑定'}}</div>
+        <div v-if="Number(row.sourceOnly)">已追加来源</div><div v-else-if="row.goodsCode">{{row.warehouseName}} · {{Number(row.pendingBin)?'待分配':'已绑定'}}</div>
       </template></el-table-column>
       <el-table-column label="品类" prop="category" min-width="110"/>
       <el-table-column label="采购规格" prop="specification" min-width="140" show-overflow-tooltip/>
@@ -63,8 +63,21 @@
     <el-drawer v-model="drawer" size="min(850px,96vw)" :before-close="beforeClose" :title="draft.code+' · 选品资料'" :close-on-click-modal="false">
       <a v-if="draft.url" :href="draft.url" target="_blank" rel="noopener noreferrer">打开采购来源 · {{source(draft)}} ↗</a>
       <p v-if="draft.status==='READY'&&(!draft.specs?.length||draft.shops?.length===0)" class="hint">待审资料缺少规格或店铺，请先撤回补齐。</p>
-      <el-alert v-if="draft.goodsCode" type="success" :closable="false"
+      <el-alert v-if="Number(draft.sourceOnly)" type="success" :closable="false" :title="draft.goodsCode+' · 已追加采购来源，目标店铺和规格仅作选品记录'"/>
+      <el-alert v-else-if="draft.goodsCode" type="success" :closable="false"
         :title="draft.goodsCode+' · '+draft.warehouseName+(Number(draft.pendingBin)?' · 请在货品库位绑定中分配同名日常主位':' · 已绑定主位')"/>
+      <section v-if="draft.sources?.length">
+        <h3>同款采购来源 · {{draft.sources.length}} 条</h3>
+        <el-table :data="draft.sources" max-height="240">
+          <el-table-column label="采购链接" width="140"><template #default="{row}">
+            <a :href="row.url" target="_blank" rel="noopener noreferrer">{{row.code}} ↗</a>
+          </template></el-table-column>
+          <el-table-column prop="title" label="标题" show-overflow-tooltip/>
+          <el-table-column prop="specification" label="采购规格" show-overflow-tooltip/>
+          <el-table-column prop="price" label="报价（元）" width="120"/>
+        </el-table>
+        <el-button v-if="draft.goods && canExpand" type="primary" plain @click="sales?.open(draft.goods)">销售规格与扩店</el-button>
+      </section>
       <details v-if="draft.reviews?.length" open>
         <summary>审核记录</summary>
         <p v-for="(r,i) in draft.reviews" :key="i">{{r.reviewedAt}} · {{r.reviewer}} · {{r.decision==='RETURN'?'退回':'通过'}} {{r.reason}}</p>
@@ -121,10 +134,28 @@
       </template>
       <p v-else>需要图片库权限才能查看和关联图片。</p>
       <template v-if="canReview && draft.status==='READY'">
-        <el-divider content-position="left">人工审核 · 新建货品</el-divider>
+        <el-divider content-position="left">人工审核</el-divider>
+        <el-radio-group v-if="canLink" v-model="linkExisting" :disabled="busy">
+          <el-radio-button :value="false">新建货品</el-radio-button>
+          <el-radio-button :value="true">关联已有货品</el-radio-button>
+        </el-radio-group>
         <el-form label-position="top" :disabled="busy">
           <el-form-item label="审核意见（退回必填）"><el-input v-model="review.reason" maxlength="500" type="textarea"/></el-form-item>
-          <div class="review-grid">
+          <template v-if="linkExisting">
+            <p>仅追加采购来源，不修改原货品价格、主图、库存、库位或 SKU。请核对包装规格与采购单位，扩店可在关联后单独操作。</p>
+            <el-input v-model.trim="keyword" placeholder="搜索同品类货品编码或名称，最多显示 30 条" @input="selected=null;matches=[]" @keyup.enter.prevent="findGoods">
+              <template #append><el-button @click="findGoods">查询</el-button></template>
+            </el-input>
+            <el-table :data="matches" max-height="250" empty-text="请输入关键词查询启用且未淘汰的正式货品">
+              <el-table-column prop="goodsCode" label="编码" width="120"/>
+              <el-table-column prop="goodsName" label="货品"/>
+              <el-table-column prop="specification" label="规格"/>
+              <el-table-column prop="unit" label="单位" width="65"/>
+              <el-table-column prop="price" label="参考价"/>
+              <el-table-column width="80"><template #default="{row}"><el-button link type="primary" @click="selected=row">{{selected?.id===row.id?'已选择':'选择'}}</el-button></template></el-table-column>
+            </el-table>
+          </template>
+          <div v-else class="review-grid">
             <el-form-item label="主位仓库"><el-select v-model="review.warehouseId">
               <el-option v-for="w in draft.warehouses" :key="w.id" :value="w.id" :label="w.name"/>
             </el-select></el-form-item>
@@ -137,7 +168,7 @@
             </el-form-item>
           </div>
         </el-form>
-        <p class="hint">将新建 1 个货品、{{draft.specs.length}} 个内部 SKU、{{draft.specs.length*review.shops.length}} 条店铺映射。首张成图作为货品主图。无空闲同名日常主位时转待分配。不会入库或发布。</p>
+        <p v-if="!linkExisting" class="hint">将新建 1 个货品、{{draft.specs.length}} 个内部 SKU、{{draft.specs.length*review.shops.length}} 条店铺映射。首张成图作为货品主图。无空闲同名日常主位时转待分配。不会入库或发布。</p>
       </template>
       <template #footer>
         <el-button :disabled="busy" @click="drawer=false">关闭</el-button>
@@ -148,10 +179,12 @@
         <el-button v-else-if="edit && !busy && draft.status==='READY'" :loading="busy" @click="save('WITHDRAW')">撤回为草稿</el-button>
         <template v-if="canReview && draft.status==='READY'">
           <el-button type="warning" :disabled="busy||!review.reason.trim()" @click="decide('RETURN')">退回修改</el-button>
-          <el-button type="primary" :loading="busy" :disabled="!review.unit||!review.warehouseId||!review.mode||!review.shops.length||!draft.specs.length||review.shops.some((s:any)=>!s.prefix)" @click="decide('APPROVE')">通过并建档</el-button>
+          <el-button v-if="linkExisting" type="primary" :loading="busy" :disabled="!selected" @click="addSource">通过并追加来源</el-button>
+          <el-button v-else type="primary" :loading="busy" :disabled="!review.unit||!review.warehouseId||!review.mode||!review.shops.length||!draft.specs.length||review.shops.some((s:any)=>!s.prefix)" @click="decide('APPROVE')">通过并建档</el-button>
         </template>
       </template>
     </el-drawer>
+    <SalesSpecs ref="sales"/>
     <el-dialog :model-value="!!preview" title="查看素材" append-to-body width="min(900px,95vw)" @close="preview=null">
       <ImageAssetPicture v-if="preview" :asset="preview" style="height:68vh"/>
     </el-dialog>
@@ -165,6 +198,35 @@ import {api,type AuthUser} from '../api'
 const props=defineProps<{user?:AuthUser}>()
 const edit=computed(()=>props.user?.permissions.includes('selection.edit'))
 const canReview=computed(()=>props.user?.permissions.includes('selection.approve'))
+import SalesSpecs from '../components/SalesSpecs.vue'
+const sales=ref<InstanceType<typeof SalesSpecs>>()
+const allowed=(keys:string[])=>keys.every(key=>props.user?.permissions.includes(key))
+const canLink=computed(()=>allowed(['master.goods.view','button.goods.manage']))
+const canExpand=computed(()=>canLink.value&&allowed(['master.skus.view','master.compositions.view','button.compositions.manage','master.shops.view','master.mappings.view','master.data.manage']))
+const linkExisting=ref(false),keyword=ref(''),selected=ref<any>(),matches=ref<any[]>([])
+async function findGoods(){
+  if(busy.value||!keyword.value)return
+  busy.value=true
+  selected.value=null
+  matches.value=[]
+  try{
+    matches.value=await api<any[]>('/api/selection/'+draft.value.id+'/matches?q='+encodeURIComponent(keyword.value))
+    if(!matches.value.length)ElMessage.info('未找到同品类可关联货品')
+  }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
+async function addSource(){
+  if(!selected.value||busy.value)return
+  busy.value=true
+  const {id:goodsId,goodsCode,goodsName,unit}=selected.value
+  try{
+    try{await ElMessageBox.confirm('请确认同款且每'+unit+'的包装一致。将追加到 '+goodsCode+' '+goodsName+'，通过后无法撤回。','确认采购来源',{type:'warning'})}catch{return}
+    const body=JSON.stringify({revision:draft.value.revision,goodsId,goodsCode,unit,reason:review.value.reason})
+    await api('/api/selection/'+draft.value.id+'/source',{method:'POST',body})
+    drawer.value=false
+    ElMessage.success('已追加来源至 '+goodsCode)
+    await load(page.value)
+  }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
 const review=ref<any>({})
 async function decide(decision:string){
   if(busy.value)return
@@ -217,6 +279,7 @@ async function open(row:any){
   try{
     const detail=await api<any>('/api/selection/'+row.id)
     if(detail.revision!==row.revision){await load(page.value);return ElMessage.warning('资料已更新，请重新打开')}
+    linkExisting.value=false;keyword.value="";selected.value=null;matches.value=[]
     draft.value={...row,...detail}
     review.value={reason:'',unit:'',mode:'',warehouseId:detail.warehouses?.length===1?detail.warehouses[0].id:null,
       shops:(detail.options||[]).filter((s:any)=>detail.shops.includes(s.id)).map((s:any)=>({...s,fixed:!!s.prefix}))}

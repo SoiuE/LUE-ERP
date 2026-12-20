@@ -66,6 +66,8 @@ public class SalesSpecController {
             WHERE g.id=? AND g.status='ACTIVE' AND g.is_deleted=FALSE FOR UPDATE
             """,id);
         if(rows.isEmpty()) throw new IllegalArgumentException("仅启用且已正式发号的货品可生成 SKU");
+        if(!db.queryForList("SELECT id FROM goods_retirements WHERE live_goods=? FOR UPDATE",id).isEmpty())
+            throw new IllegalArgumentException("淘汰中或已清空货品不能新增销售规格或扩店");
         var row=rows.get(0);
         int generation=((Number)row.get("generation")).intValue();
         String code=row.get("displayCode")+(generation>1?"-V"+generation:"");

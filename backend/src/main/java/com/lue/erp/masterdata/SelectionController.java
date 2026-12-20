@@ -31,12 +31,12 @@ public class SelectionController {
             @AuthenticationPrincipal AuthUser user){
         auth.requirePermission(user.id(),"selection.view");
         if(page<1||q.length()>300||!Set.of("","DRAFT","READY","APPROVED","PENDING_BIN").contains(status))throw new IllegalArgumentException("查询条件无效");
-        String pending="c.status='APPROVED' AND NOT EXISTS (SELECT 1 FROM warehouse_goods_location_assignments a WHERE a.warehouse_goods_id=c.goods_id AND a.warehouse_id=c.warehouse_id AND a.is_primary_pick=TRUE AND a.status='ACTIVE')";
+        String pending="c.status='APPROVED' AND c.source_only=FALSE AND NOT EXISTS (SELECT 1 FROM warehouse_goods_location_assignments a WHERE a.warehouse_goods_id=c.goods_id AND a.warehouse_id=c.warehouse_id AND a.is_primary_pick=TRUE AND a.status='ACTIVE')";
         String from=" FROM selection_candidates c JOIN users u ON u.id=c.owner_id LEFT JOIN goods_categories g ON g.id=c.category_id "+
             "LEFT JOIN warehouse_goods wg ON wg.id=c.goods_id LEFT JOIN warehouses w ON w.id=c.warehouse_id WHERE (?='' OR c.status=? OR (?='PENDING_BIN' AND "+pending+")) AND LOCATE(?,CONCAT_WS(' ', "+XP+",c.title,c.english_title,c.specification,c.source_url,c.source_key,g.name,wg.goods_code,u.display_name))>0";
         long total=db.queryForObject("SELECT COUNT(*)"+from,Long.class,status,status,status,q.trim());
         var items=db.queryForList("SELECT "+XP+" code,c.id,c.title,c.english_title englishTitle,c.source_url url,c.source_key sourceKey,"+
-            "c.category_id categoryId,g.name category,c.specification,c.purchase_price price,c.notes,c.status,wg.goods_code goodsCode,w.warehouse_name warehouseName,IF("+pending+",1,0) pendingBin,c.revision,(SELECT COUNT(*) FROM selection_specs sp WHERE sp.candidate_id=c.id) specCount,u.display_name owner,c.updated_at updatedAt"+
+            "c.category_id categoryId,g.name category,c.specification,c.purchase_price price,c.notes,c.status,IF(c.source_only,1,0) sourceOnly,wg.goods_code goodsCode,w.warehouse_name warehouseName,IF("+pending+",1,0) pendingBin,c.revision,(SELECT COUNT(*) FROM selection_specs sp WHERE sp.candidate_id=c.id) specCount,u.display_name owner,c.updated_at updatedAt"+
             from+" ORDER BY c.id DESC LIMIT 30 OFFSET ?",status,status,status,q.trim(),(page-1L)*30);
         return ApiResponse.ok(Map.of("items",items,"total",total,"categories",db.queryForList(
             "SELECT id,code,name FROM goods_categories WHERE enabled=TRUE ORDER BY code")));
@@ -100,6 +100,19 @@ public class SelectionController {
     public ApiResponse<Map<String,Object>> details(@PathVariable long id,@AuthenticationPrincipal AuthUser user){
         auth.requirePermission(user.id(),"selection.view");
         var result=db.queryForMap("SELECT revision FROM selection_candidates WHERE id=?",id);
+        result.put("sources",db.queryForList("""
+            SELECT c.id,CONCAT('XP-',LPAD(c.id,GREATEST(6,LENGTH(c.id)),'0')) code,c.source_url url,
+                   c.purchase_price price,c.specification,c.title,c.updated_at approvedAt
+            FROM selection_candidates anchor JOIN selection_candidates c ON c.goods_id=anchor.goods_id
+            WHERE anchor.id=? AND c.status='APPROVED' ORDER BY c.updated_at DESC,c.id DESC
+            """,id));
+        if(auth.hasPermission(user.id(),"master.goods.view"))
+            result.put("goods",db.queryForList("""
+                SELECT g.id,g.goods_code goodsCode,g.goods_name goodsName,g.unit
+                FROM selection_candidates c JOIN warehouse_goods g ON g.id=c.goods_id
+                WHERE c.id=? AND g.status='ACTIVE' AND g.is_deleted=FALSE
+                  AND NOT EXISTS (SELECT 1 FROM goods_retirements r WHERE r.live_goods=g.id)
+                """,id).stream().findFirst().orElse(null));
         result.put("reviews",db.queryForList("""
             SELECT r.decision,r.reason,u.display_name reviewer,r.reviewed_at reviewedAt
             FROM selection_reviews r JOIN users u ON u.id=r.reviewer_id

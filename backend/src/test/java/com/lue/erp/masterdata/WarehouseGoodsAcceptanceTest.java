@@ -591,6 +591,25 @@ class WarehouseGoodsAcceptanceTest {
                 var result=review.review(id,input,admin,request).data();
                 assertEquals("XPQ-000"+n,result.get("goodsCode"));
                 assertEquals(n==1,result.get("assigned"));
+                if(n==1){
+                    String other="https://detail.1688.com/offer/880042.html";
+                    desk.add(new SelectionController.Batch(List.of(other)),admin);
+                    long second=db.queryForObject("SELECT id FROM selection_candidates WHERE source_url=?",Long.class,other);
+                    desk.save(second,new SelectionController.Draft(0,"同款","Same",category,"500 贴",new BigDecimal("1.75"),"","SUBMIT",
+                            specs,List.of(1L),List.of()),admin);
+                    var match=review.matches(second,"XPQ-0001",admin).data().get(0);
+                    assertEquals(result.get("goodsId"),match.get("id"));
+                    long good=((Number)match.get("id")).longValue();
+                    var source=new SelectionReviewController.Source(1,good,"XPQ-0001","卷","同款");
+                    assertThrows(AccessDeniedException.class,()->review.source(second,source,denied));
+                    assertThrows(IllegalArgumentException.class,()->review.source(second,
+                            new SelectionReviewController.Source(1,good,"XPQ-0001","包",""),admin));
+                    review.source(second,source,admin);
+                    assertThrows(IllegalArgumentException.class,()->review.source(second,source,admin));
+                    assertEquals(2,items(desk.details(id,admin).data(),"sources").size());
+                    assertEquals(0,new BigDecimal("2.25").compareTo(db.queryForObject(
+                            "SELECT reference_purchase_price FROM warehouse_goods WHERE id=?",BigDecimal.class,good)));
+                }
                 assertThrows(IllegalArgumentException.class,()->review.review(id,input,admin,request));
                 assertEquals(2,items(desk.details(id,admin).data(),"reviews").size());
                 assertEquals(4,db.queryForObject("SELECT COUNT(*) FROM shop_sku_mappings WHERE platform_sku LIKE ?",Integer.class,"%-XPQ-000"+n+"-%"));

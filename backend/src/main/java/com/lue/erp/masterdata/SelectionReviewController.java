@@ -34,6 +34,60 @@ public class SelectionReviewController {
         this.images=images;
     }
 
+    public record Source(long revision,long goodsId,String goodsCode,String unit,String reason) {}
+
+    private void requireSource(AuthUser user){
+        for(String permission:List.of("selection.view","selection.approve","master.goods.view","button.goods.manage"))
+            auth.requirePermission(user.id(),permission);
+    }
+
+    private static final String MATCH="""
+        SELECT g.id,g.goods_code goodsCode,g.goods_name goodsName,g.specification,g.unit,
+               g.reference_purchase_price price
+        FROM warehouse_goods g JOIN goods_code_issues i ON i.goods_id=g.id
+        JOIN selection_candidates c ON c.category_id=i.category_id
+        WHERE c.id=? AND c.status='READY' AND g.status='ACTIVE' AND g.is_deleted=FALSE
+          AND NOT EXISTS (SELECT 1 FROM goods_retirements r WHERE r.live_goods=g.id)
+        """;
+
+    @GetMapping("/{id}/matches")
+    public ApiResponse<List<Map<String,Object>>> matches(@PathVariable long id,@RequestParam String q,
+            @AuthenticationPrincipal AuthUser user){
+        requireSource(user);
+        String key=q.trim();
+        if(key.isEmpty()||key.length()>255)throw new IllegalArgumentException("请输入货品编码或名称");
+        return ApiResponse.ok(db.queryForList(MATCH+"""
+             AND (LOCATE(?,g.goods_code)>0 OR LOCATE(?,g.goods_name)>0)
+             ORDER BY (g.goods_code=?) DESC,g.goods_code LIMIT 30
+            """,id,key,key,key));
+    }
+
+    @PostMapping("/{id}/source")
+    @Transactional(isolation=Isolation.READ_COMMITTED)
+    public ApiResponse<Map<String,Object>> source(@PathVariable long id,@RequestBody Source input,
+            @AuthenticationPrincipal AuthUser user){
+        requireSource(user);
+        String reason=Objects.toString(input.reason(),"").trim();
+        if(reason.length()>500)throw new IllegalArgumentException("审核意见最多 500 字");
+        if(db.queryForList("""
+            SELECT id FROM selection_candidates WHERE id=? AND revision=? AND status='READY'
+            AND goods_id IS NULL FOR UPDATE
+            """,id,input.revision()).isEmpty())throw new IllegalArgumentException("选品已处理或发生变化，请刷新");
+        var rows=db.queryForList(MATCH+" AND g.id=? FOR UPDATE",id,input.goodsId());
+        if(rows.size()!=1||!Objects.equals(input.goodsCode(),rows.get(0).get("goodsCode"))
+                ||!Objects.equals(input.unit(),rows.get(0).get("unit")))
+            throw new IllegalArgumentException("请重新核对同品类、未淘汰的启用货品及采购单位");
+        db.update("""
+            UPDATE selection_candidates SET status='APPROVED',goods_id=?,source_only=TRUE,
+             updated_by=?,revision=revision+1 WHERE id=?
+            """,input.goodsId(),user.id(),id);
+        db.update("""
+            INSERT INTO selection_reviews(candidate_id,revision,reviewer_id,decision,reason)
+            VALUES (?,?,?,'APPROVE',?)
+            """,id,input.revision(),user.id(),reason);
+        return ApiResponse.ok(rows.get(0));
+    }
+
     public record Review(long revision,String decision,String reason,Long warehouseId,String unit,
                          String mode,List<SalesSpecController.Shop> shops) {}
 
