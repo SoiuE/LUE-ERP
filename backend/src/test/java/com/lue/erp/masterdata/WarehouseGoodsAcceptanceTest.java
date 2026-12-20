@@ -620,6 +620,36 @@ class WarehouseGoodsAcceptanceTest {
         });
     }
 
+    @Test void selectionTemplatesCopyPackingWithoutChangingCosts(){
+        var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var desk=new SelectionController(db,context.getBean(AuthService.class));
+            long cat=db.queryForObject("SELECT id FROM goods_categories WHERE code='TZ'",Long.class);
+            var pack=new SelectionController.Packing("卷","贴",500,BigDecimal.TEN,null,null,new BigDecimal("15.5"));
+            var specs=List.of(new SelectionController.Spec("2Rolls",BigDecimal.valueOf(2)));
+            var template=new SelectionController.Template("卷贴","500 贴/卷",pack,specs);
+            assertThrows(AccessDeniedException.class,()->desk.template(cat,template,denied));
+            assertThrows(IllegalArgumentException.class,()->desk.template(cat,new SelectionController.Template("错","规格",
+                    new SelectionController.Packing("卷","贴",0,null,null,null,null),specs),admin));
+            long tid=desk.template(cat,template,admin).data();
+            assertThrows(IllegalArgumentException.class,()->desk.template(cat,template,admin));
+            assertEquals(template,desk.templates(cat,admin).data().get(0).get("data"));
+            String url="https://detail.1688.com/offer/7777043.html";
+            desk.add(new SelectionController.Batch(List.of(url)),admin);
+            long id=db.queryForObject("SELECT id FROM selection_candidates WHERE source_url=?",Long.class,url);
+            desk.save(id,new SelectionController.Draft(0,"贴纸","Stickers",cat,template.specification(),new BigDecimal("2.25"),"","SUBMIT",
+                    specs,List.of(1L),List.of(),pack),admin);
+            desk.archive(tid,admin);
+            assertTrue(desk.templates(cat,admin).data().isEmpty());
+            var saved=desk.details(id,admin).data();
+            assertEquals(pack,saved.get("packing"));
+            assertEquals(0,new BigDecimal("4.50").compareTo((BigDecimal)items(saved,"specs").get(0).get("cost")));
+            var wrong=new SelectionReviewController.Review(1,"APPROVE","",1L,"包","JIT",List.of(new SalesSpecController.Shop(1,"A")));
+            assertThrows(IllegalArgumentException.class,()->context.getBean(SelectionReviewController.class).review(id,wrong,admin,request));
+        });
+    }
+
     @Test void selectionUsesTemporaryCodesAndDoesNotCreateGoods(){
         var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
         tx.executeWithoutResult(status->{

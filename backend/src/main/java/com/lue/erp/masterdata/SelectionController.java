@@ -1,5 +1,6 @@
 package com.lue.erp.masterdata;
 
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.lue.erp.auth.AuthService;
 import com.lue.erp.auth.AuthUser;
 import com.lue.erp.common.api.ApiResponse;
@@ -94,12 +95,75 @@ public class SelectionController {
     public record Spec(String suffix,BigDecimal units){}
     public record Photo(Long id,String purpose){}
     public record Draft(long revision,String title,String englishTitle,Long categoryId,String specification,BigDecimal price,String notes,String action,
-                        List<Spec> specs,List<Long> shops,List<Photo> photos){}
+                        List<Spec> specs,List<Long> shops,List<Photo> photos,Packing packing){
+        public Draft(long revision,String title,String englishTitle,Long categoryId,String specification,BigDecimal price,String notes,
+                String action,List<Spec> specs,List<Long> shops,List<Photo> photos){
+            this(revision,title,englishTitle,categoryId,specification,price,notes,action,specs,shops,photos,null);
+        }
+    }
+    public record Packing(String unit,String pieceUnit,Integer pieces,BigDecimal lengthCm,BigDecimal widthCm,
+                          BigDecimal heightCm,BigDecimal weightG){}
+    public record Template(String name,String specification,Packing packing,List<Spec> specs){}
+    private static final ObjectMapper JSON=new ObjectMapper();
+    private static String encode(Object value){
+        try{return JSON.writeValueAsString(value);}
+        catch(java.io.IOException e){throw new IllegalArgumentException("无法保存包装资料",e);}
+    }
+    private static <T> T decode(String value,Class<T> type){
+        try{return value==null?null:JSON.readValue(value,type);}
+        catch(java.io.IOException e){throw new IllegalStateException("包装资料读取异常",e);}
+    }
+    private static Packing validate(Packing p){
+        if(p==null)return null;
+        String unit=clean(p.unit(),32),piece=clean(p.pieceUnit(),16);
+        if((p.pieces()==null)!=piece.isEmpty()||p.pieces()!=null&&(unit.isEmpty()||p.pieces()<1||p.pieces()>1000000))
+            throw new IllegalArgumentException("请同时填写采购单位、内含单位及每份数量（1 至 1000000）");
+        for(var n:Arrays.asList(p.lengthCm(),p.widthCm(),p.heightCm(),p.weightG()))
+            if(n!=null&&(unit.isEmpty()||n.signum()<=0||n.compareTo(BigDecimal.valueOf(1000000))>0||n.stripTrailingZeros().scale()>3))
+                throw new IllegalArgumentException("填写尺寸或重量时需要采购单位，数值须大于零且不超过 1000000，最多三位小数");
+        return new Packing(unit,piece,p.pieces(),p.lengthCm(),p.widthCm(),p.heightCm(),p.weightG());
+    }
+
+    @GetMapping("/templates")
+    public ApiResponse<List<Map<String,Object>>> templates(@RequestParam long categoryId,@AuthenticationPrincipal AuthUser user){
+        auth.requirePermission(user.id(),"selection.view");
+        return ApiResponse.ok(db.query("""
+            SELECT id,payload FROM selection_templates WHERE category_id=? AND archived_by IS NULL ORDER BY name
+            """,(rs,n)->Map.<String,Object>of("id",rs.getLong(1),"data",decode(rs.getString(2),Template.class)),categoryId));
+    }
+
+    @PostMapping("/templates") @Transactional
+    public ApiResponse<Long> template(@RequestParam long categoryId,@RequestBody Template input,@AuthenticationPrincipal AuthUser user){
+        edit(user);
+        auth.requirePermission(user.id(),"selection.templates.manage");
+        String name=clean(input.name(),60),spec=clean(input.specification(),255);
+        Packing p=validate(input.packing());
+        if(name.isEmpty()||spec.isEmpty()||p==null||p.unit().isEmpty())
+            throw new IllegalArgumentException("模板需要名称、采购规格和采购单位");
+        validateSpecs(input.specs(),true);
+        if(db.queryForList("SELECT id FROM goods_categories WHERE id=? AND enabled=TRUE FOR UPDATE",categoryId).isEmpty())
+            throw new IllegalArgumentException("请选择启用品类");
+        if(!db.queryForList("SELECT id FROM selection_templates WHERE category_id=? AND active_name=?",categoryId,name).isEmpty())
+            throw new IllegalArgumentException("同品类已有同名模板，请更换名称或停用旧模板");
+        db.update("INSERT INTO selection_templates(category_id,name,payload,created_by) VALUES (?,?,?,?)",
+                categoryId,name,encode(new Template(name,spec,p,input.specs())),user.id());
+        return ApiResponse.ok(db.queryForObject("SELECT LAST_INSERT_ID()",Long.class));
+    }
+
+    @PostMapping("/templates/{id}/archive")
+    public ApiResponse<Long> archive(@PathVariable long id,@AuthenticationPrincipal AuthUser user){
+        edit(user);
+        auth.requirePermission(user.id(),"selection.templates.manage");
+        if(db.update("UPDATE selection_templates SET archived_by=? WHERE id=? AND archived_by IS NULL",user.id(),id)!=1)
+            throw new IllegalArgumentException("模板已停用或不存在");
+        return ApiResponse.ok(id);
+    }
 
     @GetMapping("/{id}") @Transactional(readOnly=true)
     public ApiResponse<Map<String,Object>> details(@PathVariable long id,@AuthenticationPrincipal AuthUser user){
         auth.requirePermission(user.id(),"selection.view");
-        var result=db.queryForMap("SELECT revision FROM selection_candidates WHERE id=?",id);
+        var result=db.queryForMap("SELECT revision,CAST(packing AS CHAR CHARACTER SET utf8mb4) packing FROM selection_candidates WHERE id=?",id);
+        result.put("packing",decode((String)result.get("packing"),Packing.class));
         result.put("sources",db.queryForList("""
             SELECT c.id,CONCAT('XP-',LPAD(c.id,GREATEST(6,LENGTH(c.id)),'0')) code,c.source_url url,
                    c.purchase_price price,c.specification,c.title,c.updated_at approvedAt
@@ -145,16 +209,19 @@ public class SelectionController {
         return ApiResponse.ok(result);
     }
 
-    private void detailsForSave(long id,Draft d,AuthUser user,boolean submit){
-        if(d.specs()==null)throw new IllegalArgumentException("请刷新选品中心后重新编辑");
-        if(d.specs().size()>100||submit&&d.specs().isEmpty())throw new IllegalArgumentException("候选规格最多 100 个，提审至少需要一个");
+    private static void validateSpecs(List<Spec> specs,boolean submit){
+        if(specs==null)throw new IllegalArgumentException("请刷新选品中心后重新编辑");
+        if(specs.size()>100||submit&&specs.isEmpty())throw new IllegalArgumentException("候选规格最多 100 个，提审至少需要一个");
         Set<String> suffixes=new HashSet<>();
-        for(Spec spec:d.specs()){
+        for(Spec spec:specs){
             if(spec==null||!clean(spec.suffix(),32).matches("[A-Za-z0-9]{1,32}")||spec.units()==null||
                spec.units().signum()<=0||spec.units().scale()>4||spec.units().compareTo(BigDecimal.TEN.pow(14))>=0)
                 throw new IllegalArgumentException("规格后缀限英文字母和数字，消耗数量须为正数且最多四位小数");
             if(!suffixes.add(spec.suffix().trim().toUpperCase(Locale.ROOT)))throw new IllegalArgumentException("候选规格后缀重复");
         }
+    }
+    private void detailsForSave(long id,Draft d,AuthUser user,boolean submit){
+        validateSpecs(d.specs(),submit);
         if(d.shops()!=null||submit){
             auth.requirePermission(user.id(),"master.shops.view");
             if(d.shops()==null||submit&&d.shops().isEmpty()||d.shops().stream().anyMatch(Objects::isNull)||new HashSet<>(d.shops()).size()!=d.shops().size())
@@ -213,6 +280,8 @@ public class SelectionController {
                 throw new IllegalArgumentException("请选择启用品类");
             if(db.queryForList("SELECT id FROM selection_candidates WHERE id=? AND revision=? AND status='DRAFT' FOR UPDATE",id,d.revision()).isEmpty())
                 throw new IllegalArgumentException("记录已变化，请刷新后重试");
+            Packing packing=validate(d.packing());
+            if(packing!=null)db.update("UPDATE selection_candidates SET packing=? WHERE id=?",encode(packing),id);
             detailsForSave(id,d,user,submit);
             changed=db.update("""
                 UPDATE selection_candidates SET title=?,english_title=?,category_id=?,specification=?,purchase_price=?,notes=?,

@@ -85,16 +85,41 @@
       <el-form label-position="top" :disabled="!writable||busy" style="margin-top:20px">
         <el-form-item label="中文标题"><el-input v-model="draft.title" maxlength="300"/></el-form-item>
         <el-form-item label="英文标题"><el-input v-model="draft.englishTitle" type="textarea" maxlength="500"/></el-form-item>
-        <el-form-item label="货品品类"><el-select v-model="draft.categoryId" filterable clearable>
+        <el-form-item label="货品品类"><el-select v-model="draft.categoryId" filterable clearable @change="loadTemplates">
           <el-option v-for="g in categories" :key="g.id" :value="g.id" :label="g.code+' · '+g.name"/>
         </el-select></el-form-item>
+        <div v-if="writable && draft.categoryId" class="template-bar">
+          <el-select v-model="templateId" filterable clearable placeholder="选择本品类的规格模板" style="flex:1;min-width:190px">
+            <el-option v-for="t in templates" :key="t.id" :value="t.id" :label="t.data.name+' · '+t.data.specification"/>
+          </el-select>
+          <el-button :disabled="!templateId" @click="templateAction('apply')">套用</el-button>
+          <template v-if="user?.permissions.includes('selection.templates.manage')">
+            <el-button @click="templateAction('create')">存为模板</el-button>
+            <el-button link type="danger" :disabled="!templateId" @click="templateAction('archive')">停用</el-button>
+          </template>
+        </div>
         <el-form-item label="采购规格"><el-input v-model="draft.specification" maxlength="300" placeholder="例如 500 贴 / 卷"/></el-form-item>
         <el-form-item label="采购单价（元）"><el-input-number v-model="draft.price" :precision="4" :min="0" :controls="false"/></el-form-item>
+        <template v-if="draft.packing">
+          <div class="review-grid">
+            <el-form-item label="采购单位"><el-input v-model.trim="draft.packing.unit" placeholder="卷" maxlength="32"/></el-form-item>
+            <el-form-item label="每采购单位内含数量"><el-input-number v-model="draft.packing.pieces" :precision="0" :min="1" :max="1000000" :controls="false" placeholder="500"/></el-form-item>
+            <el-form-item label="内含单位"><el-input v-model.trim="draft.packing.pieceUnit" placeholder="贴" maxlength="16"/></el-form-item>
+          </div>
+          <div class="measurements">
+            <el-form-item v-for="field in measures" :key="field.key" :label="field.label">
+              <el-input-number style="width:100%" v-model="draft.packing[field.key]" :min="0.001" :max="1000000" :precision="3" :controls="false" placeholder="选填"/>
+            </el-form-item>
+          </div>
+          <p class="hint">尺寸与重量按一个采购单位填写。内含数量用于换算展示，不改变库存单位。</p>
+        </template>
         <el-divider content-position="left">销售规格与采购成本</el-divider>
         <div class="variants" v-for="(spec,i) in draft.specs" :key="i">
           <el-form-item label="规格后缀"><el-input v-model.trim="spec.suffix" placeholder="如 1Roll" maxlength="32"/></el-form-item>
           <el-form-item label="消耗采购单位"><el-input-number style="width:100%" v-model="spec.units" :min="0.0001" :precision="4" :controls="false"/></el-form-item>
-          <el-form-item label="采购成本（元）"><b>{{cost(draft.price,spec.units)}}</b></el-form-item>
+          <el-form-item label="采购成本（元）"><div><b>{{cost(draft.price,spec.units)}}</b>
+            <div v-if="spec.units && draft.packing?.pieces && draft.packing.pieceUnit" class="hint">共 {{multiply(spec.units,draft.packing.pieces)}} {{draft.packing.pieceUnit}}</div>
+            <div v-if="spec.units && draft.packing?.weightG" class="hint">约 {{multiply(spec.units,draft.packing.weightG)}} g</div></div></el-form-item>
           <el-button link type="danger" @click="draft.specs.splice(i,1)">移除</el-button>
         </div>
         <el-button v-if="writable" :disabled="draft.specs?.length>=100" @click="draft.specs.push({suffix:'',units:1})">＋ 添加销售规格</el-button>
@@ -159,7 +184,7 @@
             <el-form-item label="主位仓库"><el-select v-model="review.warehouseId">
               <el-option v-for="w in draft.warehouses" :key="w.id" :value="w.id" :label="w.name"/>
             </el-select></el-form-item>
-            <el-form-item label="采购单位"><el-input v-model.trim="review.unit" maxlength="32" placeholder="卷、包、个"/></el-form-item>
+            <el-form-item label="采购单位"><el-input v-model.trim="review.unit" :disabled="!!draft.packing?.unit||busy" maxlength="32" placeholder="卷、包、个"/></el-form-item>
             <el-form-item label="默认订单模式"><el-select v-model="review.mode">
               <el-option value="JIT" label="JIT"/><el-option value="WAREHOUSE" label="备货仓发"/>
             </el-select></el-form-item>
@@ -267,6 +292,49 @@ const kinds=[{key:'REFERENCE',label:'采购参考图'},{key:'FINAL',label:'处�
 const preview=ref<any>()
 const writable=computed(()=>edit.value&&draft.value.status==='DRAFT')
 function beforeClose(done:()=>void){if(!busy.value)done()}
+const measures=[{key:'lengthCm',label:'长（cm）'},{key:'widthCm',label:'宽（cm）'},{key:'heightCm',label:'高（cm）'},{key:'weightG',label:'单份重量（g）'}]
+function multiply(units:number,factor:number){
+  if(units>=1e14||!Number.isFinite(units))return '—'
+  const raw=(BigInt(units.toFixed(4).replace('.',''))*BigInt(Number(factor).toFixed(3).replace('.',''))).toString().padStart(8,'0')
+  return (raw.slice(0,-7)+'.'+raw.slice(-7)).replace(/0+$/,'').replace(/\.$/,'')
+}
+const templates=ref<any[]>([]),templateId=ref<number>()
+let templateSeq=0
+async function loadTemplates(){
+  const seq=++templateSeq
+  templates.value=[]
+  templateId.value=undefined
+  if(!writable.value||!draft.value.categoryId)return
+  try{
+    const data=await api<any[]>('/api/selection/templates?categoryId='+draft.value.categoryId)
+    if(seq===templateSeq)templates.value=data
+  }catch(e){if(seq===templateSeq)ElMessage.error((e as Error).message)}
+}
+async function templateAction(action:'apply'|'create'|'archive'){
+  if(busy.value||!writable.value)return
+  const t=templates.value.find(x=>x.id===templateId.value)
+  if(!t&&action!=='create')return
+  busy.value=true
+  try{
+    const d=draft.value
+    if(action==='create'){
+      const {value}=await ElMessageBox.prompt('保存采购规格、包装参数和销售规格。价格、图片、标题及店铺不保存。','保存品类模板',{inputPattern:/^.{1,60}$/,inputErrorMessage:'名称为 1 至 60 字'})
+      const body=JSON.stringify({name:value,specification:d.specification,packing:d.packing,specs:d.specs.map(({suffix,units}:any)=>({suffix,units}))})
+      const id=await api<number>('/api/selection/templates?categoryId='+d.categoryId,{method:'POST',body})
+      await loadTemplates()
+      templateId.value=id
+      ElMessage.success('已保存模板，当前草稿仍需单独保存')
+    }else if(action==='archive'){
+      await ElMessageBox.confirm('停用「'+t.data.name+'」？已保存的选品不受影响。','停用模板')
+      await api('/api/selection/templates/'+t.id+'/archive',{method:'POST'})
+      await loadTemplates()
+    }else{
+      await ElMessageBox.confirm('套用「'+t.data.name+'」将替换当前采购规格、包装参数和销售规格。价格与店铺保留，请核对后保存。','套用模板')
+      const {specification,packing,specs}=JSON.parse(JSON.stringify(t.data))
+      Object.assign(d,{specification,packing,specs})
+    }
+  }catch(e){if(e!=='cancel'&&e!=='close')ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
 function cost(price:number,units:number){
   if(price==null||!units||!Number.isFinite(Number(price))||price>=1e12||units>=1e14)return '—'
   const scale=(x:number)=>BigInt(Number(x).toFixed(4).replace('.',''))
@@ -280,8 +348,9 @@ async function open(row:any){
     const detail=await api<any>('/api/selection/'+row.id)
     if(detail.revision!==row.revision){await load(page.value);return ElMessage.warning('资料已更新，请重新打开')}
     linkExisting.value=false;keyword.value="";selected.value=null;matches.value=[]
-    draft.value={...row,...detail}
-    review.value={reason:'',unit:'',mode:'',warehouseId:detail.warehouses?.length===1?detail.warehouses[0].id:null,
+    draft.value={...row,...detail,packing:detail.packing||{}}
+    void loadTemplates()
+    review.value={reason:'',unit:detail.packing?.unit||'',mode:'',warehouseId:detail.warehouses?.length===1?detail.warehouses[0].id:null,
       shops:(detail.options||[]).filter((s:any)=>detail.shops.includes(s.id)).map((s:any)=>({...s,fixed:!!s.prefix}))}
     drawer.value=true
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
@@ -343,7 +412,7 @@ async function save(action:string){
     const specs=draft.value.specs.map((s:any)=>({suffix:s.suffix,units:s.units}))
     const shops=draft.value.shops
     const photos=draft.value.photos?.map((x:any)=>({id:x.id,purpose:x.purpose}))
-    const body=JSON.stringify({revision,title,englishTitle,categoryId,specification,price,notes,action,specs,shops,photos})
+    const body=JSON.stringify({revision,title,englishTitle,categoryId,specification,price,notes,action,specs,shops,photos,packing:draft.value.packing})
     await api('/api/selection/'+id,{method:'POST',body})
     drawer.value=false
     ElMessage.success(action==='SUBMIT'?'已提交待审':action==='SAVE'?'草稿已保存':'已撤回')
@@ -355,6 +424,8 @@ async function save(action:string){
 a{color:var(--el-color-primary);text-decoration:none;font-size:13px}
 .en{color:var(--el-text-color-secondary);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .el-pagination{margin-top:16px;justify-content:flex-end}
+.template-bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:14px;background:#f2f6fa;border-radius:8px;margin-bottom:18px}
+.measurements{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
 .variants{display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:12px;align-items:center}
 .paste-zone{width:100%;padding:16px 6px;background:white;border:1px dashed #91a6bc;border-radius:6px;cursor:pointer;color:#465d73}
 .paste-zone:focus{outline:2px solid var(--el-color-primary);background:var(--el-color-primary-light-9)}

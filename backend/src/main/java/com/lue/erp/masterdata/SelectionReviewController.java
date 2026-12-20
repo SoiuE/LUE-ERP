@@ -46,7 +46,8 @@ public class SelectionReviewController {
                g.reference_purchase_price price
         FROM warehouse_goods g JOIN goods_code_issues i ON i.goods_id=g.id
         JOIN selection_candidates c ON c.category_id=i.category_id
-        WHERE c.id=? AND c.status='READY' AND g.status='ACTIVE' AND g.is_deleted=FALSE
+        WHERE c.id=? AND c.status='READY'
+          AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.unit')),''),g.unit)=g.unit AND g.status='ACTIVE' AND g.is_deleted=FALSE
           AND NOT EXISTS (SELECT 1 FROM goods_retirements r WHERE r.live_goods=g.id)
         """;
 
@@ -102,7 +103,8 @@ public class SelectionReviewController {
         if(reason.length()>500||(!approve&&(!"RETURN".equals(input.decision())||reason.isEmpty())))
             throw new IllegalArgumentException("退回请填写原因，审核意见最多 500 字");
         var rows=db.queryForList("""
-            SELECT title,specification,category_id,purchase_price,notes FROM selection_candidates
+            SELECT title,specification,category_id,purchase_price,notes,
+                   JSON_UNQUOTE(JSON_EXTRACT(packing,'$.unit')) packUnit FROM selection_candidates
             WHERE id=? AND revision=? AND status='READY' AND goods_id IS NULL FOR UPDATE
             """,id,input.revision());
         if(rows.isEmpty())throw new IllegalArgumentException("该选品已处理或资料有变化，请刷新");
@@ -125,6 +127,8 @@ public class SelectionReviewController {
         if(input.unit()==null||input.unit().isBlank()||input.warehouseId()==null||
                 db.queryForList("SELECT id FROM warehouses WHERE id=? AND status='ACTIVE' FOR UPDATE",input.warehouseId()).isEmpty())
             throw new IllegalArgumentException("请填写计量单位并选择启用仓库");
+        String unit=Objects.toString(row.get("packUnit"),"");
+        if(!unit.isBlank()&&!unit.equals(input.unit().trim()))throw new IllegalArgumentException("采购单位与提审资料不一致");
         var shops=db.queryForList("SELECT shop_id FROM selection_shops WHERE candidate_id=? ORDER BY shop_id",Long.class,id);
         var specs=db.queryForList("SELECT suffix,units FROM selection_specs WHERE candidate_id=? ORDER BY position_no",id);
         if(specs.isEmpty()||shops.isEmpty()||input.shops()==null||input.shops().stream().anyMatch(Objects::isNull)
