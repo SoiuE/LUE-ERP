@@ -17,7 +17,10 @@ public class SelectionFlowController {
     private final AuthService auth;
     public SelectionFlowController(JdbcTemplate db,AuthService auth){this.db=db;this.auth=auth;}
     public record Change(long shopId,String suffix,BigDecimal price){}
-    public record Plan(Long ruleId,BigDecimal packaging,List<Change> overrides){}
+    public record Plan(Long ruleId,BigDecimal packaging,List<Change> overrides,
+                       Map<String,BigDecimal> profits,BigDecimal factor){
+        public Plan(Long ruleId,BigDecimal packaging,List<Change> overrides){this(ruleId,packaging,overrides,null,null);}
+    }
     public record Line(long shopId,String suffix,BigDecimal suggested,BigDecimal price){}
     public record Supply(String suffix,BigDecimal cost,BigDecimal targetProfit,BigDecimal discount,BigDecimal suggested,BigDecimal price){}
     public record Snapshot(Plan plan,List<Line> lines,List<Supply> supply){}
@@ -74,10 +77,23 @@ public class SelectionFlowController {
         check(!rows.isEmpty(),"定价模板已更新或不可用，请重新选择并核对价格");
         return rows.get(0);
     }
+    static void validatePricing(List<SelectionController.Spec> specs,Map<String,BigDecimal> profits,BigDecimal factor){
+        if(factor!=null)check(factor.signum()>0&&factor.compareTo(BigDecimal.ONE)<=0&&factor.stripTrailingZeros().scale()<=6,
+            "折扣应大于 0 且不超过 1，最多六位小数");
+        if(profits==null)return; // Existing snapshots and templates use the rule's profit.
+        check(specs!=null&&profits.size()==specs.size()&&specs.size()<=100,"请核对每个规格的利润，绑定时规格须与模板一致");
+        for(var spec:specs){
+            var profit=spec==null||spec.suffix()==null?null:profits.get(spec.suffix());
+            check(profit!=null&&profit.signum()>=0&&profit.stripTrailingZeros().scale()<=4&&profit.compareTo(BigDecimal.TEN.pow(10))<0,
+                "每个规格需填写非负利润，最多四位小数，绑定时后缀须与模板一致");
+        }
+    }
     static Snapshot compute(JdbcTemplate db,Estimate e){
         var p=e.plan();
         check(p!=null&&p.ruleId()!=null,"请选择定价模板");
         var r=rule(db,p.ruleId());
+        validatePricing(e.specs(),p.profits(),p.factor());
+        var factor=p.factor()!=null?p.factor():((BigDecimal)r.get("discount_pct")).movePointLeft(2);
         var pack=Objects.requireNonNullElse(p.packaging(),BigDecimal.ZERO);
         check(pack.signum()>=0&&pack.scale()<=4&&pack.precision()<=14,"请核对单件包装费");
         var lines=new ArrayList<Line>();
@@ -93,11 +109,11 @@ public class SelectionFlowController {
             for(var s:e.specs()){
                 check(s!=null&&s.units()!=null&&s.units().signum()>0&&s.suffix()!=null&&s.suffix().matches("[a-zA-Z0-9]{1,32}"),"请补齐销售规格后缀及用量");
                 var base=e.price().multiply(s.units()).setScale(4,RoundingMode.HALF_UP);
-                var amount=base.add((BigDecimal)r.get("target_profit"));
-                var suggested=amount.movePointRight(2).divide((BigDecimal)r.get("discount_pct"),2,RoundingMode.CEILING);
+                var profit=p.profits()==null?(BigDecimal)r.get("target_profit"):p.profits().get(s.suffix());
+                var suggested=base.add(profit).divide(factor,2,RoundingMode.CEILING);
                 var common=Objects.requireNonNullElse(edits.remove("0:"+s.suffix()),suggested);
                 check(common.signum()>0&&common.compareTo(BigDecimal.TEN.pow(14))<0,"供货价须大于零且整数部分不超过 14 位");
-                supply.add(new Supply(s.suffix(),base,(BigDecimal)r.get("target_profit"),((BigDecimal)r.get("discount_pct")).movePointLeft(2),suggested,common));
+                supply.add(new Supply(s.suffix(),base,profit,factor,suggested,common));
                 for(var shop:shops){
                     check(shop!=null,"请选择有效店铺");
                     var price=Objects.requireNonNullElse(edits.remove(shop+":"+s.suffix()),common);

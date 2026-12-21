@@ -637,6 +637,16 @@ class WarehouseGoodsAcceptanceTest {
             var id=plan52().ruleId();
             flow.setDefault(new SelectionFlowController.DefaultRule(id),admin);
             assertEquals(id,SelectionFlowController.defaultRule(db));
+            var pair=List.of(spec,new SelectionController.Spec("B",BigDecimal.valueOf(2)));
+            var profits=java.util.Map.of("A",BigDecimal.ZERO,"B",new BigDecimal("3.25"));
+            for(var factor:List.of(BigDecimal.ONE,new BigDecimal("0.7"))){
+                var custom=new SelectionFlowController.Plan(id,BigDecimal.ZERO,List.of(),profits,factor);
+                var result=SelectionFlowController.compute(db,new SelectionFlowController.Estimate(new BigDecimal("2.25"),List.of(),pair,custom));
+                assertEquals(factor.equals(BigDecimal.ONE)?List.of(new BigDecimal("2.25"),new BigDecimal("7.75")):
+                    List.of(new BigDecimal("3.22"),new BigDecimal("11.08")),result.supply().stream().map(SelectionFlowController.Supply::price).toList());
+            }
+            assertThrows(IllegalArgumentException.class,()->SelectionFlowController.validatePricing(pair,profits,BigDecimal.ZERO));
+            assertThrows(IllegalArgumentException.class,()->SelectionFlowController.validatePricing(pair,java.util.Map.of("A",BigDecimal.ONE),BigDecimal.ONE));
             var manual=new SelectionFlowController.Plan(id,BigDecimal.ZERO,List.of(new SelectionFlowController.Change(0,"A",BigDecimal.TEN)));
             var quote=SelectionFlowController.compute(db,new SelectionFlowController.Estimate(BigDecimal.ONE,List.of(1L,2L),List.of(spec),manual));
             assertEquals(List.of(BigDecimal.TEN,BigDecimal.TEN),quote.lines().stream().map(SelectionFlowController.Line::price).toList());
@@ -873,14 +883,18 @@ class WarehouseGoodsAcceptanceTest {
             long tid=desk.template(cat,template,admin).data();
             assertThrows(IllegalArgumentException.class,()->desk.template(cat,template,admin));
             assertEquals(template,desk.templates(cat,admin).data().get(0).get("data"));
-            var bound=plan52();
+            var bound=new SelectionFlowController.Plan(plan52().ruleId(),BigDecimal.ZERO,List.of(),java.util.Map.of("2Rolls",new BigDecimal("3.25")),BigDecimal.ONE);
             desk.bindPrice(tid,bound,admin);
+            var applied=(SelectionController.Template)desk.templates(cat,admin).data().get(0).get("data");
+            assertEquals(bound.profits(),applied.profits());
+            assertEquals(bound.factor(),applied.factor());
             assertEquals(bound.ruleId(),((SelectionController.Template)desk.templates(cat,admin).data().get(0).get("data")).ruleId());
             String url="https://detail.1688.com/offer/7777043.html";
             desk.add(new SelectionController.Batch(List.of(url)),admin);
             long id=db.queryForObject("SELECT id FROM selection_candidates WHERE source_url=?",Long.class,url);
             desk.save(id,new SelectionController.Draft(0,"贴纸","Stickers",cat,template.specification(),new BigDecimal("2.25"),"","SUBMIT",
-                    specs,List.of(1L),List.of(),pack,plan52()),admin);
+                    specs,List.of(1L),List.of(),pack,bound),admin);
+            assertEquals(new BigDecimal("7.75"),SelectionFlowController.snapshot(db,id).supply().get(0).price());
             desk.archive(tid,admin);
             assertTrue(desk.templates(cat,admin).data().isEmpty());
             var saved=desk.details(id,admin).data();

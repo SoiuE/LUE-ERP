@@ -161,7 +161,11 @@ public class SelectionController {
     }
     public record Packing(String unit,String pieceUnit,Integer pieces,BigDecimal lengthCm,BigDecimal widthCm,
                           BigDecimal heightCm,BigDecimal weightG){}
-    public record Template(String name,String specification,Packing packing,List<Spec> specs,Long ruleId,BigDecimal packaging){
+    public record Template(String name,String specification,Packing packing,List<Spec> specs,Long ruleId,BigDecimal packaging,
+                           Map<String,BigDecimal> profits,BigDecimal factor){
+        public Template(String name,String specification,Packing packing,List<Spec> specs,Long ruleId,BigDecimal packaging){
+            this(name,specification,packing,specs,ruleId,packaging,null,null);
+        }
         public Template(String name,String specification,Packing packing,List<Spec> specs){this(name,specification,packing,specs,null,null);}
     }
     private static final ObjectMapper JSON=new ObjectMapper();
@@ -201,6 +205,10 @@ public class SelectionController {
         if(name.isEmpty()||spec.isEmpty()||p==null||p.unit().isEmpty())
             throw new IllegalArgumentException("模板需要名称、采购规格和采购单位");
         validateSpecs(input.specs(),true);
+        if(input.profits()!=null||input.factor()!=null){
+            if(input.ruleId()==null)throw new IllegalArgumentException("请选择定价公式");
+            SelectionFlowController.validatePricing(input.specs(),input.profits(),input.factor());
+        }
         if(input.ruleId()!=null){
             auth.requirePermission(user.id(),"pricing.quote");
             SelectionFlowController.rule(db,input.ruleId());
@@ -210,7 +218,7 @@ public class SelectionController {
         if(!db.queryForList("SELECT id FROM selection_templates WHERE category_id=? AND active_name=?",categoryId,name).isEmpty())
             throw new IllegalArgumentException("同品类已有同名模板，请更换名称或停用旧模板");
         db.update("INSERT INTO selection_templates(category_id,name,payload,created_by) VALUES (?,?,?,?)",
-                categoryId,name,encode(new Template(name,spec,p,input.specs(),input.ruleId(),input.packaging())),user.id());
+                categoryId,name,encode(new Template(name,spec,p,input.specs(),input.ruleId(),input.packaging(),input.profits(),input.factor())),user.id());
         return ApiResponse.ok(db.queryForObject("SELECT LAST_INSERT_ID()",Long.class));
     }
 
@@ -219,11 +227,11 @@ public class SelectionController {
         edit(user);
         auth.requirePermission(user.id(),"selection.templates.manage");
         auth.requirePermission(user.id(),"pricing.quote");
-        SelectionFlowController.compute(db,new SelectionFlowController.Estimate(null,null,null,plan));
         var rows=db.queryForList("SELECT CAST(payload AS CHAR CHARACTER SET utf8mb4) FROM selection_templates WHERE id=? AND archived_by IS NULL FOR UPDATE",String.class,id);
         if(rows.isEmpty())throw new IllegalArgumentException("规格模板已停用或不存在");
         var t=decode(rows.get(0),Template.class);
-        db.update("UPDATE selection_templates SET payload=? WHERE id=?",encode(new Template(t.name(),t.specification(),t.packing(),t.specs(),plan.ruleId(),plan.packaging())),id);
+        SelectionFlowController.compute(db,new SelectionFlowController.Estimate(null,null,t.specs(),plan));
+        db.update("UPDATE selection_templates SET payload=? WHERE id=?",encode(new Template(t.name(),t.specification(),t.packing(),t.specs(),plan.ruleId(),plan.packaging(),plan.profits(),plan.factor())),id);
         return ApiResponse.ok(id);
     }
 
