@@ -64,7 +64,7 @@ public class ProfitImportService {
             Sheet guide = wb.createSheet("填写说明");
             String[][] notes = type.equals("settlement") ? new String[][]{
                 {"字段", "填写要求"}, {"店铺标识", "必填，填写系统中已启用的店铺标识"}, {"平台账单号/结算明细号", "应填写稳定标识，用于跨文件去重；缺失时进入待映射异常"},
-                {"平台订单号/平台 SKU", "用于严格匹配订单；多候选或无候选进入异常"}, {"订单模式", "可空，采用店铺 SKU 映射默认模式"},
+                {"平台订单号/平台 SKU", "用于严格匹配订单；多候选或无候选进入异常"}, {"订单模式", "必填，按订单填写 JIT 或 WAREHOUSE"},
                 {"结算日期", "必填，YYYY-MM-DD；不作为利润归属日期"}, {"平台费用（元）", "必填，为明确费用；允许负数冲正"}, {"结算金额（元）", "现金流金额，仅供结算查询，不新增销售收入"},
                 {"调整类型", "仅 FEE_DELTA、REFUND_DELTA、OTHER_COST_DELTA；不明类型进入异常"}, {"调整金额（元）", "可正可负；DELTA 为相对订单暂估的增量"}, {"最终结算", "Y 表示平台确认最终结算；其余为部分结算"}
             } : new String[][]{
@@ -151,9 +151,9 @@ public class ProfitImportService {
                 Map<String, Object> normalized = new LinkedHashMap<>(); normalized.put("shopId", shopId); normalized.put("date", day);
                 if (type.equals("settlement")) {
                     String platformSku = text(raw.get("platform_sku"));
-                    Map<String, Object> mapping = db.query("SELECT m.sku_id skuId,m.default_order_mode defaultMode FROM shop_sku_mappings m WHERE m.shop_id=? AND m.platform_sku=? AND m.status='ACTIVE' AND m.is_deleted=FALSE", rs -> rs.next() ? Map.of("skuId", rs.getLong("skuId"), "defaultMode", rs.getString("defaultMode")) : null, shopId, platformSku);
+                    Map<String, Object> mapping = db.query("SELECT m.sku_id skuId FROM shop_sku_mappings m WHERE m.shop_id=? AND m.platform_sku=? AND m.status='ACTIVE' AND m.is_deleted=FALSE", rs -> rs.next() ? Map.of("skuId", rs.getLong("skuId")) : null, shopId, platformSku);
                     if (mapping == null) throw rowError(i + 1, "平台 SKU 没有有效内部映射：" + platformSku);
-                    String mode = text(raw.get("order_mode")); if (mode.isBlank()) mode = String.valueOf(mapping.get("defaultMode")); mode = mode.toUpperCase(Locale.ROOT);
+                    String mode = text(raw.get("order_mode")); mode = mode.toUpperCase(Locale.ROOT);
                     if (!Set.of("JIT", "WAREHOUSE").contains(mode)) throw rowError(i + 1, "订单模式只能是 JIT 或 WAREHOUSE");
                     normalized.put("skuId", mapping.get("skuId")); normalized.put("platformSku", platformSku); normalized.put("platformOrderNo", emptyNull(raw.get("platform_order_no"))); normalized.put("orderMode", mode);
                     normalized.put("platformFee", money(raw.get("platform_fee"), false, i + 1)); normalized.put("settlementAmount", money(raw.get("settlement_amount"), true, i + 1));

@@ -32,7 +32,7 @@ public class ImportCenterService {
     private static final Set<String> IMPORT_TYPES = Set.of("sku", "shop_sku_mapping");
     private static final Map<String,List<String>> HEADERS = Map.of(
         "sku", List.of("internal_sku", "product_name", "spu", "name_zh", "name_en", "specification", "color", "size", "barcode", "category", "supplier_code", "purchase_price", "supply_price", "weight", "length", "width", "height", "default_product_packaging_plan", "default_shipping_material_plan", "image_url", "status", "note"),
-        "shop_sku_mapping", List.of("shop_identifier", "platform_sku", "platform_product_id", "platform_product_name", "internal_sku", "default_order_mode", "status")
+        "shop_sku_mapping", List.of("shop_identifier", "platform_sku", "platform_product_id", "platform_product_name", "internal_sku", "status")
     );
     private static final Map<String,Map<String,String>> HEADER_LABELS = Map.of(
         "sku", Map.ofEntries(
@@ -42,7 +42,7 @@ public class ImportCenterService {
             Map.entry("default_product_packaging_plan","默认产品包装方案（JSON）"),Map.entry("default_shipping_material_plan","默认发货打包材料方案（JSON）"),Map.entry("image_url","商品图片链接"),Map.entry("status","状态"),Map.entry("note","备注")
         ),
         "shop_sku_mapping", Map.of(
-            "shop_identifier","店铺标识","platform_sku","平台 SKU","platform_product_id","平台商品 ID","platform_product_name","平台商品名称","internal_sku","内部 SKU","default_order_mode","默认订单模式","status","状态"
+            "shop_identifier","店铺标识","platform_sku","平台 SKU","platform_product_id","平台商品 ID","platform_product_name","平台商品名称","internal_sku","内部 SKU","status","状态"
         )
     );
     private static final List<String> SKU_FIELDS = List.of("spu", "product_name", "name_zh", "name_en", "specification", "color", "size", "barcode", "category", "supplier_id", "purchase_price", "supply_price", "weight", "length", "width", "height", "default_product_packaging_plan", "default_shipping_material_plan", "image_url", "status", "note");
@@ -142,7 +142,7 @@ public class ImportCenterService {
             sheet.createFreezePane(0,1);sheet.setAutoFilter(new org.apache.poi.ss.util.CellRangeAddress(0,0,0,headers.size()-1));
             Row sample=sheet.createRow(1);
             Map<String,String> samples=type.equals("sku")?Map.of("internal_sku","SKU-EXAMPLE-001","product_name","示例商品","purchase_price","12.5000","supply_price","18.0000","status","ACTIVE"):
-                Map.of("shop_identifier","店铺账号标识","platform_sku","平台SKU-001","internal_sku","SKU-EXAMPLE-001","default_order_mode","JIT","status","ACTIVE");
+                Map.of("shop_identifier","店铺账号标识","platform_sku","平台SKU-001","internal_sku","SKU-EXAMPLE-001","status","ACTIVE");
             for(int i=0;i<headers.size();i++)sample.createCell(i).setCellValue(samples.getOrDefault(headers.get(i),""));
             Sheet guide=workbook.createSheet("填写说明");
             String[][] instructions=templateInstructions(type);
@@ -236,8 +236,6 @@ public class ImportCenterService {
         if(v.get("platform_product_name")!=null&&str(v.get("platform_product_name")).length()>255)errors.add("平台商品名称最长 255 个字符");
         if(v.get("shop_identifier")!=null&&count("SELECT COUNT(*) FROM shops WHERE shop_identifier=? AND status='ACTIVE' AND is_deleted=FALSE",str(v.get("shop_identifier")))==0)errors.add("店铺标识不存在或已停用");
         if(v.get("internal_sku")!=null&&count("SELECT COUNT(*) FROM skus WHERE internal_sku=? AND status='ACTIVE' AND is_deleted=FALSE",str(v.get("internal_sku")))==0)errors.add("内部 SKU 不存在或已停用");
-        String mode=v.get("default_order_mode")==null?"JIT":str(v.get("default_order_mode")).toUpperCase(Locale.ROOT);v.put("default_order_mode",mode);
-        if(!Set.of("JIT","WAREHOUSE").contains(mode))errors.add("default_order_mode 只能为 JIT 或 WAREHOUSE");
         String status=v.get("status")==null?"ACTIVE":str(v.get("status")).toUpperCase(Locale.ROOT);v.put("status",status);
         if(!Set.of("ACTIVE","INACTIVE").contains(status))errors.add("status 只能为 ACTIVE 或 INACTIVE");
         if(v.get("shop_identifier")!=null&&v.get("platform_sku")!=null&&!force&&count("SELECT COUNT(*) FROM shop_sku_mappings m JOIN shops sh ON sh.id=m.shop_id WHERE sh.shop_identifier=? AND m.platform_sku=? AND m.status='ACTIVE' AND m.is_deleted=FALSE",str(v.get("shop_identifier")),str(v.get("platform_sku")))>0)errors.add("该店铺的平台 SKU 已有有效映射；如需更新请使用强制重导入");
@@ -279,10 +277,10 @@ public class ImportCenterService {
         Long shop=jdbc.queryForObject("SELECT id FROM shops WHERE shop_identifier=? AND status='ACTIVE' AND is_deleted=FALSE",Long.class,str(v.get("shop_identifier")));
         Long sku=jdbc.queryForObject("SELECT id FROM skus WHERE internal_sku=? AND status='ACTIVE' AND is_deleted=FALSE",Long.class,str(v.get("internal_sku")));
         Long id=jdbc.query("SELECT id FROM shop_sku_mappings WHERE shop_id=? AND platform_sku=? AND status='ACTIVE' AND is_deleted=FALSE",rs->rs.next()?rs.getLong(1):null,shop,str(v.get("platform_sku")));
-        String mode=str(v.get("default_order_mode"));String status=str(v.get("status"));
+        String status=str(v.get("status"));
         if(id!=null&&!force)throw new IllegalArgumentException("店铺平台 SKU 已有有效映射："+v.get("platform_sku"));
-        if(id==null){com.lue.erp.mapping.PlatformSkuRegistry.reserve(jdbc,shop,v.get("platform_sku"));jdbc.update("INSERT INTO shop_sku_mappings(shop_id,platform_sku,platform_product_id,platform_product_name,sku_id,default_order_mode,status) VALUES (?,?,?,?,?,?,?)",shop,v.get("platform_sku"),v.get("platform_product_id"),v.get("platform_product_name"),sku,mode,status);id=jdbc.queryForObject("SELECT LAST_INSERT_ID()",Long.class);}
-        else jdbc.update("UPDATE shop_sku_mappings SET review_version=review_version+1,platform_product_id=?,platform_product_name=?,sku_id=?,default_order_mode=?,status=? WHERE id=?",v.get("platform_product_id"),v.get("platform_product_name"),sku,mode,status,id);
+        if(id==null){com.lue.erp.mapping.PlatformSkuRegistry.reserve(jdbc,shop,v.get("platform_sku"));jdbc.update("INSERT INTO shop_sku_mappings(shop_id,platform_sku,platform_product_id,platform_product_name,sku_id,status) VALUES (?,?,?,?,?,?)",shop,v.get("platform_sku"),v.get("platform_product_id"),v.get("platform_product_name"),sku,status);id=jdbc.queryForObject("SELECT LAST_INSERT_ID()",Long.class);}
+        else jdbc.update("UPDATE shop_sku_mappings SET review_version=review_version+1,platform_product_id=?,platform_product_name=?,sku_id=?,status=? WHERE id=?",v.get("platform_product_id"),v.get("platform_product_name"),sku,status,id);
         return id;
     }
 
@@ -324,7 +322,6 @@ public class ImportCenterService {
             {"平台商品 ID","否","最长 160 个字符。","ITEM-001"},
             {"平台商品名称","否","最长 255 个字符。","示例商品"},
             {"内部 SKU","是","必须匹配系统中已启用的内部 SKU。","ABC-001"},
-            {"默认订单模式","否","仅允许 JIT 或 WAREHOUSE；留空默认 JIT。","JIT"},
             {"状态","否","仅允许 ACTIVE（启用）或 INACTIVE（停用）；留空默认 ACTIVE。","ACTIVE"}
         };
     }

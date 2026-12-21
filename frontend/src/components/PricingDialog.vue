@@ -1,5 +1,5 @@
 <template>
-  <el-dialog v-model="visible" append-to-body :title="'定价与核价 · '+subject.label" width="min(960px,96vw)" :close-on-click-modal="false" :before-close="close">
+  <el-dialog v-model="visible" append-to-body :title="'定价试算 · '+subject.label" width="min(960px,96vw)" :close-on-click-modal="false" :before-close="close">
     <div v-loading="busy">
       <p>{{xp?'使用已保存的选品规格，未保存修改不参与试算。请手填每件预计包装费。':'使用成本试算中所选仓库的单件成本。已含在仓库均价中的费用不要再次添加。'}} 金额均为人民币。</p>
       <el-form label-position="top" :disabled="busy">
@@ -41,15 +41,11 @@
           </template>
           <div>七折填 70，不打折填 100。修改利润和折扣仅影响本次记录。</div>
         </div>
-        <p>申报价和核价按折前标价填写。试算优先使用核价，其次申报价，未填写时用建议标价。</p>
         <div class="grid">
-          <el-form-item label="平台申报价（可选）"><el-input-number v-model="form.declared" :min="0.01" :precision="2" :controls="false"/></el-form-item>
-          <el-form-item label="平台核价（可选）"><el-input-number v-model="form.approved" :min="0.01" :precision="2" :controls="false"/></el-form-item>
           <el-form-item label="调价备注"><el-input v-model="form.note" maxlength="500"/></el-form-item>
         </div>
         <div v-if="result" class="summary">
           <span>建议价 <b>¥{{result.suggested}}</b></span>
-          <span>{{form.approved?'核价':form.declared?'申报价':'建议价'}}试算 <b>¥{{result.price}}</b></span>
           <span>预计利润 <b>¥{{result.profit}}</b></span>
           <span>预计利润率 <b>{{result.marginPct}}%</b></span>
         </div>
@@ -57,7 +53,7 @@
         <el-alert v-if="result && result.below" type="warning" :closable="false" :title="result.profit<0?'按当前价格预计亏损':'低于目标利润金额'"/>
         <div class="bar">
           <el-button type="primary" :disabled="!live" @click="calculate(false)">试算</el-button>
-          <el-button :disabled="!result" @click="calculate(true)">保存本次核价记录</el-button>
+          <el-button :disabled="!result" @click="calculate(true)">保存本次试算记录</el-button>
           <small>仅记录，不修改商品价格、实际利润或平台数据。</small>
         </div>
       </el-form>
@@ -75,8 +71,6 @@
         <el-table-column label="店铺 / 规格或仓库" min-width="150"><template #default="{row}">{{row.shopName||(row.scoped?'指定店铺':'通用')}} · {{row.suffix||row.warehouseName}}</template></el-table-column>
         <el-table-column label="模板" min-width="125"><template #default="{row}">{{row.name}} V{{row.versionNo}}</template></el-table-column>
         <el-table-column prop="suggested" label="建议价"/>
-        <el-table-column prop="declared" label="申报价"/>
-        <el-table-column prop="approved" label="核价"/>
         <el-table-column prop="profit" label="预计利润" width="100"/>
         <el-table-column label="利润率" width="110"><template #default="{row}">{{row.marginPct}}%</template></el-table-column>
       </el-table>
@@ -91,7 +85,7 @@
         <el-form-item label="单件其他固定费用（元）"><el-input-number v-model="draft.fixed" :min="0" :precision="4" :controls="false"/></el-form-item>
         <el-form-item label="舍入方式"><el-select v-model="draft.rounding"><el-option v-for="(label,key) in roundings" :key="key" :label="label" :value="key"/></el-select></el-form-item>
       </div>
-      <p>建议标价 =（单件总成本 + 目标利润）÷ 折扣系数。七折填 70，折扣系数为 0.7。保存立即生效，已保存的旧核价记录保留原版本。</p>
+      <p>建议标价 =（单件总成本 + 目标利润）÷ 折扣系数。七折填 70，折扣系数为 0.7。保存立即生效，已保存的旧试算记录保留原版本。</p>
       <div class="formula" v-if="preview">按当前成本预览<strong>（{{preview.cost}} + {{draft.targetProfit}}）÷ {{preview.factor}} ≈ {{preview.raw}} 元 → 标价 ¥{{preview.price}}</strong></div>
       <el-button type="primary" :loading="busy" @click="saveRule">保存模板</el-button>
     </el-form>
@@ -130,7 +124,7 @@ function formula(goods:number,pack:number,fixed:number,target:number,discount:nu
 }
 const live=computed(()=>rule.value?.discount==null?null:formula(base.value,form.value.packaging,rule.value.fixedCost,form.value.targetProfit,form.value.discount,rule.value.rounding))
 const preview=computed(()=>formula(base.value,form.value.packaging,draft.value.fixed,draft.value.targetProfit,draft.value.discount,draft.value.rounding))
-function resetPrices(){form.value.declared=null;form.value.approved=null;form.value.note=''}
+function resetPrices(){form.value.note=''}
 function close(done:()=>void){if(!busy.value)done()}
 async function run(fn:()=>Promise<void>){
   if(busy.value)return

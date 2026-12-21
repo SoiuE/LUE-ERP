@@ -4,7 +4,7 @@
     <PricingDialog ref="pricing" :manage="user?.permissions.includes('pricing.rules')"/>
     <div class="management-head">
       <div><div class="eyebrow">PRODUCT DATA <span>/</span> SELECTION</div>
-        <h1>选品中心</h1><p>从采购链接建立候选记录。提交待审只保留 XP 编号，不生成货品、SKU 或库存。</p>
+        <h1>选品中心</h1><p>从采购链接建立候选记录。先核对规格、店铺和定价，再采集与处理图片。最终审核通过后才生成店铺 SKU 和草稿任务。</p>
       </div>
       <el-button v-if="edit&&user?.permissions.includes('menu.mobile')" @click="showQr">手机选品</el-button>
       <el-button v-if="edit" type="primary" @click="importing=true;results=[];links=''">＋ 录入链接</el-button>
@@ -29,7 +29,7 @@
     <div v-else-if="!drawer"><p>{{mobileResult||'正在读取选品资料…'}}</p>
       <van-button v-if="mobileResult" block type="primary" @click="startMobile">打开新表单</van-button>
     </div>
-    <div class="workspace" :class="{split:drawer&&!mobileEntry}">
+    <div class="workspace" style="min-width:0" :class="{split:drawer&&!mobileEntry}">
     <template v-if="!mobileEntry">
     <div style="min-width:0">
     <el-table scrollbar-always-on @sort-change="changeSort" :data="rows" v-loading="loading" empty-text="暂无符合条件的选品" stripe max-height="calc(100vh - 310px)">
@@ -53,7 +53,10 @@
       <el-table-column label="候选规格" width="100"><template #default="{row}">{{row.specCount}} 款</template></el-table-column>
       <el-table-column label="负责人" prop="owner" width="110"/>
       <el-table-column label="状态" width="100"><template #default="{row}">
-        <el-tag :type="row.status==='READY'?'warning':'info'">{{row.status==='READY'?'待审核':row.status==='APPROVED'?'已建档':'草稿'}}</el-tag>
+        <el-tag :type="row.status==='READY'?'warning':'info'">{{row.status==='READY'?(row.imageStage==='PROCESSED'?'待审核':'待处理'):row.status==='APPROVED'?'已建档':'草稿'}}</el-tag>
+      </template></el-table-column>
+      <el-table-column label="图片 / 草稿" width="152"><template #default="{row}">
+        {{row.status==='APPROVED'&&row.imageStage&&!Number(row.sourceOnly)?(Number(row.pendingDrafts)?'待存草稿 · '+row.pendingDrafts+' 店':'已保存平台草稿'):stageName(row.imageStage)}}
       </template></el-table-column>
       <el-table-column label="更新日期" width="128"><template #default="{row}">{{row.updatedAt?.slice(0,10)}}</template></el-table-column>
       <el-table-column label="操作" width="116" :fixed="drawer?false:'right'"><template #default="{row}">
@@ -83,6 +86,18 @@
     </template>
     <aside v-if="drawer" class="editor">
       <h3>{{draft.code}} · 选品资料</h3>
+      <div v-if="draft.status==='READY'" class="flow">
+        <strong>{{stageName(draft.imageStage)}}</strong>
+        <p v-if="draft.imageFolder">本地目录 · {{draft.imageFolder}}</p>
+        <p v-if="!draft.imageStage">旧待审资料请撤回为草稿，核对定价后重新提交。</p>
+        <template v-if="user?.permissions.includes('selection.robot')&&['PENDING','COLLECTED'].includes(draft.imageStage)">
+          <p>影刀可自动回传。人工补录前请核对本地文件，确认图片已实际完成对应步骤。</p>
+          <el-input v-model.trim="folder" placeholder="图片所在的本地文件夹" maxlength="500"/>
+          <el-button :disabled="busy||!folder" @click="markImages">{{draft.imageStage==='PENDING'?'确认已采集到本地':'确认图片处理完成'}}</el-button>
+        </template>
+        <el-button :disabled="busy" @click="refreshFlow">刷新图片状态</el-button>
+      </div>
+      <div class="flow" v-if="draft.tasks?.length"><div v-for="task in draft.tasks" :key="task.id">{{task.shopName}} · {{task.draftId?'已存草稿 '+task.draftId:'等待影刀保存草稿'}}</div></div>
       <el-form v-if="mobileEntry" label-position="top"><el-form-item required label="采购链接"><el-input type="textarea" v-model.trim="draft.url" :disabled="busy" maxlength="2048" placeholder="粘贴商品链接"/></el-form-item></el-form>
       <a v-else-if="draft.url" :href="draft.url" target="_blank" rel="noopener noreferrer">打开采购来源 · {{source(draft)}} ↗</a>
       <p v-if="draft.status==='READY'&&(!draft.specs?.length||draft.shops?.length===0)" class="hint">待审资料缺少规格或店铺，请先撤回补齐。</p>
@@ -163,9 +178,30 @@
           </el-select>
         </el-form-item>
         <p v-else>需要店铺查看权限才能设置目标店铺和提审。</p>
+        <section v-if="user?.permissions.includes('pricing.quote')" class="flow">
+          <h3>店铺 SKU 定价（元）</h3>
+          <template v-if="writable">
+            <el-form-item label="定价模板">
+              <el-select v-model="draft.ruleId" clearable placeholder="选择模板，或在下方管理定价模板" @visible-change="(v:boolean)=>v&&loadRules()">
+                <el-option v-for="x in rules" :key="x.id" :label="x.name+' · V'+x.versionNo+' · '+x.discount+'%'" :value="x.id"/>
+              </el-select>
+            </el-form-item>
+            <el-form-item label="每件包装费（元）"><el-input-number v-model="draft.packaging" :min="0" :precision="4" :controls="false"/></el-form-item>
+            <el-button v-if="templateId&&user?.permissions.includes('selection.templates.manage')" :disabled="!draft.ruleId" @click="bindPrice">将当前定价绑定至所选规格模板</el-button>
+            <p>按采购用量、包装费、固定费用、目标利润及折扣自动计算。修改价优先，清空恢复自动价。存为规格模板时一并绑定所选定价版本。</p>
+            <el-button v-if="draft.overrides?.length" @click="draft.overrides=[]">清除手动改价</el-button>
+            <p v-if="estimateError" style="color:#b53923">{{estimateError}}</p>
+            <p v-else-if="!prices.length">请选择定价模板，补齐采购单价、销售规格和店铺。</p>
+          </template>
+          <div v-for="line in prices" :key="line.shopId+':'+line.suffix" class="price-row">
+            <span>{{shopName(line.shopId)}} · {{line.suffix}}<br/>自动价 ¥{{line.suggested}}</span>
+            <el-input-number v-if="writable" :model-value="overrideFor(line)" @update:model-value="(v:number|undefined|null)=>changePrice(line,v)" :min="0.01" :precision="2" :controls="false" :placeholder="String(line.suggested)"/>
+            <strong>¥{{writable?(overrideFor(line)??line.suggested):line.price}}</strong>
+          </div>
+        </section>
         <el-form-item label="备注"><el-input v-model="draft.notes" type="textarea" :rows="4" maxlength="1000" show-word-limit/></el-form-item>
       </el-form>
-      <el-button v-if="!mobileEntry&&user?.permissions.includes('pricing.quote')" type="primary" plain :disabled="busy" @click="pricing?.open({type:'XP',id:draft.id,label:draft.code})">按已保存规格定价与核价</el-button>
+      <el-button v-if="!mobileEntry&&user?.permissions.includes('pricing.quote')" type="primary" plain :disabled="busy" @click="pricing?.open({type:'XP',id:draft.id,label:draft.code})">管理定价模板与试算</el-button>
       <el-divider content-position="left">选品素材</el-divider>
       <template v-if="draft.photos">
         <p class="hint">共 {{draft.photos.length}} / 20 张。上传后图片立即进入图片库，保存草稿或提交后才关联选品。移除关联保留原图。</p>
@@ -218,9 +254,6 @@
               <el-option v-for="w in draft.warehouses" :key="w.id" :value="w.id" :label="w.name"/>
             </el-select></el-form-item>
             <el-form-item label="采购单位"><el-input v-model.trim="review.unit" :disabled="!!draft.packing?.unit||busy" maxlength="32" placeholder="卷、包、个"/></el-form-item>
-            <el-form-item label="默认订单模式"><el-select v-model="review.mode">
-              <el-option value="JIT" label="JIT"/><el-option value="WAREHOUSE" label="备货仓发"/>
-            </el-select></el-form-item>
             <el-form-item v-for="s in review.shops" :key="s.id" :label="s.name+' · 店铺前缀'">
               <el-input v-model.trim="s.prefix" maxlength="16" :disabled="s.fixed||busy" placeholder="例如 A，确认后固定"/>
             </el-form-item>
@@ -232,13 +265,13 @@
         <el-button :disabled="busy" v-if="!mobileEntry" @click="closeEditor">关闭</el-button>
         <template v-if="edit && draft.status==='DRAFT'">
           <el-button :disabled="busy" @click="save('SAVE')">保存草稿</el-button>
-          <el-button type="primary" :disabled="!draft.options" :loading="busy" @click="save('SUBMIT')">保存并提交待审</el-button>
+          <el-button type="primary" :disabled="!draft.options" :loading="busy" @click="save('SUBMIT')">保存并提交采集</el-button>
         </template>
         <el-button v-else-if="edit && !busy && draft.status==='READY'" :loading="busy" @click="save('WITHDRAW')">撤回为草稿</el-button>
         <template v-if="canReview && draft.status==='READY'">
           <el-button type="warning" :disabled="busy||!review.reason.trim()" @click="decide('RETURN')">退回修改</el-button>
-          <el-button v-if="linkExisting" type="primary" :loading="busy" :disabled="!selected" @click="addSource">通过并追加来源</el-button>
-          <el-button v-else type="primary" :loading="busy" :disabled="!review.unit||!review.warehouseId||!review.mode||!review.shops.length||!draft.specs.length||review.shops.some((s:any)=>!s.prefix)" @click="decide('APPROVE')">通过并建档</el-button>
+          <el-button v-if="linkExisting" type="primary" :loading="busy" :disabled="!selected||draft.imageStage!=='PROCESSED'" @click="addSource">通过并追加来源</el-button>
+          <el-button v-else type="primary" :loading="busy" :disabled="!user?.permissions.includes('pricing.quote')||!review.unit||!review.warehouseId||draft.imageStage!=='PROCESSED'||!review.shops.length||!draft.specs.length||review.shops.some((s:any)=>!s.prefix)" @click="decide('APPROVE')">通过并建档</el-button>
         </template>
       </div>
     </aside>
@@ -248,7 +281,7 @@
       <template #footer>
         <el-button @click="unsaved=false">关闭</el-button>
         <el-button @click="resumeEdit('SAVE')">保存草稿</el-button>
-        <el-button type="primary" :disabled="!draft.options" @click="resumeEdit('SUBMIT')">保存并提交审核</el-button>
+        <el-button type="primary" :disabled="!draft.options" @click="resumeEdit('SUBMIT')">保存并提交采集</el-button>
       </template>
     </el-dialog>
     <SalesSpecs ref="sales"/>
@@ -259,7 +292,7 @@
 </template>
 <script setup lang="ts">
 import PricingDialog from '../components/PricingDialog.vue'
-import {computed,onMounted,ref,nextTick} from 'vue'
+import {computed,onMounted,ref,nextTick,watch} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import ImageAssetPicture from '../components/ImageAssetPicture.vue'
 import {api,type AuthUser} from '../api'
@@ -330,6 +363,40 @@ async function load(n=1){
   finally{if(seq===request)loading.value=false}
 }
 function search(){void load(1)}
+const rules=ref<any[]>([]),folder=ref(''),quotes=ref<any[]>([]),estimateError=ref(''),estimating=ref(false)
+const stageName=(stage:string)=>({PENDING:'待采集图片',COLLECTED:'已采集 · 待处理',PROCESSED:'图片已处理'} as Record<string,string>)[stage]||'—'
+const shopName=(id:number)=>draft.value.options?.find((s:any)=>s.id===id)?.name||('店铺 '+id)
+const prices=computed(()=>writable.value?quotes.value:draft.value.snapshot?.lines||[])
+function overrideFor(line:any){return draft.value.overrides?.find((x:any)=>x.shopId===line.shopId&&x.suffix===line.suffix)?.price}
+function changePrice(line:any,price:number|undefined|null){
+  const rest=draft.value.overrides.filter((x:any)=>x.shopId!==line.shopId||x.suffix!==line.suffix)
+  if(price!=null)rest.push({shopId:line.shopId,suffix:line.suffix,price})
+  draft.value.overrides=rest
+}
+async function loadRules(){
+  if(!props.user?.permissions.includes('pricing.quote'))return
+  try{rules.value=await api<any[]>('/api/selection/flow/rules')}catch(e){ElMessage.error((e as Error).message)}
+}
+async function refreshFlow(){
+  const id=draft.value.id
+  try{
+    const data=await api<any>('/api/selection/'+id)
+    if(draft.value.id!==id)return
+    if(data.revision!==draft.value.revision){drawer.value=false;await load(page.value);return}
+    draft.value.imageStage=data.imageStage;draft.value.imageFolder=data.imageFolder
+    folder.value=data.imageFolder||''
+    await load(page.value)
+  }catch(e){ElMessage.error((e as Error).message)}
+}
+async function markImages(){
+  if(busy.value)return
+  busy.value=true
+  try{
+    const d=draft.value
+    await api('/api/selection/flow/images/'+d.id,{method:'POST',body:JSON.stringify({revision:d.revision,stage:d.imageStage==='PENDING'?'COLLECTED':'PROCESSED',folder:folder.value})})
+    await refreshFlow()
+  }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
+}
 function specPayload({suffix,units,lengthCm,widthCm,heightCm}:any){return {suffix,units,lengthCm,widthCm,heightCm}}
 const mobileUrl=location.origin+'/mobile/selection',qrOpen=ref(false),qr=ref<HTMLCanvasElement>()
 const mobileResult=ref('')
@@ -350,8 +417,9 @@ async function startMobile(){
   mobileResult.value=''
   try{
     const data=await api<any>('/api/selection/mobile-options')
+    void loadRules()
     categories.value=data.categories
-    draft.value={...data,code:'手机录入',url:'',status:'DRAFT',revision:0,packing:{},specs:[],shops:data.options?[]:undefined}
+    draft.value={...data,code:'手机录入',packaging:0,overrides:[],url:'',status:'DRAFT',revision:0,packing:{},specs:[],shops:data.options?[]:undefined}
     templateId.value=undefined;templates.value=[]
     drawer.value=true
   }catch(e){mobileResult.value=(e as Error).message}
@@ -408,6 +476,19 @@ async function loadTemplates(){
     if(seq===templateSeq)templates.value=data
   }catch(e){if(seq===templateSeq)ElMessage.error((e as Error).message)}
 }
+async function bindPrice(){
+  const id=templateId.value
+  const t=templates.value.find((x:any)=>x.id===id)
+  if(!id||!t||!draft.value.ruleId||busy.value)return
+  try{
+    await ElMessageBox.confirm('更新「'+t.data.name+'」的定价版本及包装费？不更改已保存的选品和各店铺手动改价。','确认模板绑定')
+    busy.value=true
+    await api('/api/selection/templates/'+id+'/bind-price',{method:'POST',body:JSON.stringify({ruleId:draft.value.ruleId,packaging:draft.value.packaging||0})})
+    await loadTemplates()
+    templateId.value=id
+    ElMessage.success('已绑定，后续套用该规格模板时自动带出定价')
+  }catch(e){if(e instanceof Error)ElMessage.error(e.message)}finally{busy.value=false}
+}
 async function templateAction(action:'apply'|'create'|'archive'){
   if(busy.value||!writable.value)return
   const t=templates.value.find(x=>x.id===templateId.value)
@@ -416,8 +497,8 @@ async function templateAction(action:'apply'|'create'|'archive'){
   try{
     const d=draft.value
     if(action==='create'){
-      const {value}=await ElMessageBox.prompt('保存采购规格、包装参数和销售规格。价格、图片、标题及店铺不保存。','保存品类模板',{inputPattern:/^.{1,60}$/,inputErrorMessage:'名称为 1 至 60 字'})
-      const body=JSON.stringify({name:value,specification:d.specification,packing:d.packing,specs:d.specs.map(specPayload)})
+      const {value}=await ElMessageBox.prompt('保存采购规格、包装、销售规格和定价模板绑定。单独改价、图片及店铺不保存。','保存品类模板',{inputPattern:/^.{1,60}$/,inputErrorMessage:'名称为 1 至 60 字'})
+      const body=JSON.stringify({name:value,specification:d.specification,packing:d.packing,specs:d.specs.map(specPayload),ruleId:d.ruleId,packaging:d.packaging||0})
       const id=await api<number>('/api/selection/templates?categoryId='+d.categoryId,{method:'POST',body})
       await loadTemplates()
       templateId.value=id
@@ -427,9 +508,9 @@ async function templateAction(action:'apply'|'create'|'archive'){
       await api('/api/selection/templates/'+t.id+'/archive',{method:'POST'})
       await loadTemplates()
     }else{
-      await ElMessageBox.confirm('套用「'+t.data.name+'」将替换当前采购规格、包装参数和销售规格。价格与店铺保留，请核对后保存。','套用模板')
+      await ElMessageBox.confirm('套用「'+t.data.name+'」将替换当前采购规格、包装参数和销售规格及绑定的定价模板。将重置手动改价，请核对后保存。','套用模板')
       const {specification,packing,specs}=JSON.parse(JSON.stringify(t.data))
-      Object.assign(d,{specification,packing,specs})
+      Object.assign(d,{specification,packing,specs,ruleId:t.data.ruleId,packaging:t.data.packaging||0,overrides:[]})
     }
   }catch(e){if(e!=='cancel'&&e!=='close')ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
@@ -446,10 +527,12 @@ async function open(row:any){
     const detail=await api<any>('/api/selection/'+row.id)
     if(detail.revision!==row.revision){await load(page.value);return ElMessage.warning('资料已更新，请重新打开')}
     linkExisting.value=false;keyword.value="";selected.value=null;matches.value=[]
-    draft.value={...row,...detail,packing:detail.packing||{}}
+    draft.value={...row,...detail,packing:detail.packing||{},overrides:[],packaging:0,...detail.snapshot?.plan}
+    folder.value=detail.imageFolder||''
+    void loadRules()
     initial=JSON.stringify(draft.value)
     void loadTemplates()
-    review.value={reason:'',unit:detail.packing?.unit||'',mode:'',warehouseId:detail.warehouses?.length===1?detail.warehouses[0].id:null,
+    review.value={reason:'',unit:detail.packing?.unit||'',warehouseId:detail.warehouses?.length===1?detail.warehouses[0].id:null,
       shops:(detail.options||[]).filter((s:any)=>detail.shops.includes(s.id)).map((s:any)=>({...s,fixed:!!s.prefix}))}
     drawer.value=true
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
@@ -503,6 +586,20 @@ async function add(){
     await load()
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
+watch(()=>JSON.stringify([drawer.value,draft.value.id,draft.value.price,draft.value.specs,draft.value.shops,draft.value.ruleId,draft.value.packaging]),(_,__,cleanup)=>{
+  const d=draft.value
+  quotes.value=[];estimateError.value='';estimating.value=false
+  if(!drawer.value||!writable.value||!d.ruleId||!d.price||!d.shops?.length||!d.specs?.length)return
+  estimating.value=true
+  let active=true
+  const timer=setTimeout(async()=>{
+    try{
+      const value=await api<any>('/api/selection/flow/estimate',{method:'POST',body:JSON.stringify({price:d.price,specs:d.specs.map(specPayload),shops:d.shops,plan:{ruleId:d.ruleId,packaging:d.packaging||0}})})
+      if(active)quotes.value=value.lines
+    }catch(e){if(active)estimateError.value=(e as Error).message}finally{if(active)estimating.value=false}
+  },220)
+  cleanup(()=>{active=false;clearTimeout(timer)})
+})
 async function save(action:string){
   if(busy.value)return
   busy.value=true
@@ -511,21 +608,27 @@ async function save(action:string){
     const specs=draft.value.specs.map(specPayload)
     const shops=draft.value.shops
     const photos=draft.value.photos?.map((x:any)=>({id:x.id,purpose:x.purpose}))
-    const body=JSON.stringify({revision,title,englishTitle,categoryId,specification,price,notes,action,specs,shops,photos,packing:draft.value.packing})
+    const plan=draft.value.ruleId?{ruleId:draft.value.ruleId,packaging:draft.value.packaging||0,overrides:(draft.value.overrides||[]).filter((x:any)=>shops?.includes(x.shopId)&&specs.some((s:any)=>s.suffix===x.suffix))}:null
+    if(action==='SUBMIT'&&(!plan||estimateError.value||!prices.value.length||estimating.value))return ElMessage.warning('请先完成并核对店铺 SKU 定价')
+    const body=JSON.stringify({plan,revision,title,englishTitle,categoryId,specification,price,notes,action,specs,shops,photos,packing:draft.value.packing})
     if(props.mobileEntry){
       const result=await api<any>('/api/selection/mobile',{method:'POST',body:JSON.stringify({url:draft.value.url,draft:JSON.parse(body)})})
-      mobileResult.value=result.code+(action==='SUBMIT'?' 已提交待审':' 草稿已保存')+'，可在电脑选品中心查阅。'
+      mobileResult.value=result.code+(action==='SUBMIT'?' 已提交图片采集':' 草稿已保存')+'，可在电脑选品中心查阅。'
       drawer.value=false
       return
     }
     await api('/api/selection/'+id,{method:'POST',body})
     drawer.value=false
-    ElMessage.success(action==='SUBMIT'?'已提交待审':action==='SAVE'?'草稿已保存':'已撤回')
+    ElMessage.success(action==='SUBMIT'?'已提交图片采集':action==='SAVE'?'草稿已保存':'已撤回')
     await load(page.value)
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
 </script>
 <style scoped>
+.flow{padding:14px;margin:14px 0;background:#f1f6fc;border-radius:10px;overflow-wrap:anywhere;font-size:14px}
+.flow h3{margin-top:0}
+.price-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;border-top:1px solid #cddbea;padding:10px 0}
+.price-row .el-input-number{width:120px}
 .dimensions{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;border-bottom:1px solid #dae3ee}
 .phone-selection .editor{max-height:none;overflow:visible;padding:12px;border:0;border-radius:12px}
 .phone-selection .variants{grid-template-columns:repeat(2,minmax(0,1fr))}

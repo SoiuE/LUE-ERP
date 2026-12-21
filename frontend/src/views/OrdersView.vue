@@ -1,6 +1,6 @@
 <template>
   <div class="page-stack">
-    <div class="page-heading"><div><div class="eyebrow">SALES DATA</div><h1>订单数据</h1><p>订单导入、模式筛选和 SKU 归集情况</p></div></div>
+    <div class="page-heading"><div><div class="eyebrow">SALES DATA</div><h1>订单数据</h1><p>同一 SKU 可同时用于 JIT 和仓发。导入时每行填写 JIT 或 WAREHOUSE。</p></div></div>
     <el-card shadow="never">
       <div class="toolbar">
         <el-input v-model="shopId" placeholder="店铺 ID" style="max-width: 120px" />

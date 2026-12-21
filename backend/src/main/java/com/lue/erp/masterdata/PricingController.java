@@ -94,7 +94,7 @@ public class PricingController {
             ORDER BY r.name
             """);
         var history=db.queryForList("""
-            SELECT q.id,q.suffix,q.goods_cost goodsCost,q.packaging,q.suggested,q.declared,q.approved,q.profit,
+            SELECT q.id,q.suffix,q.goods_cost goodsCost,q.packaging,q.suggested,q.profit,
                    q.target_profit targetProfit,q.discount_pct discount,q.activity_price activityPrice,q.margin_pct marginPct,q.note,q.created_at createdAt,r.name,r.version_no versionNo,r.fee,r.margin,
                    r.fixed_cost fixedCost,r.rounding,w.warehouse_name warehouseName,u.display_name operator,
                    IF(?,s.shop_name,NULL) shopName,q.shop_id IS NOT NULL scoped
@@ -143,9 +143,7 @@ public class PricingController {
         String rounding=r.get("rounding").toString();
         BigDecimal suggested=cost.add(target).movePointRight(2).divide(discount,
             "TENTH".equals(rounding)?1:2,"NEAREST".equals(rounding)?RoundingMode.HALF_UP:RoundingMode.CEILING);
-        if(input.declared()!=null)number(input.declared(),2,true);
-        if(input.approved()!=null)number(input.approved(),2,true);
-        BigDecimal price=input.approved()!=null?input.approved():input.declared()!=null?input.declared():suggested;
+        BigDecimal price=suggested;
         if(price.signum()==0)throw new IllegalArgumentException("舍入后价格为零，请选择向上取整");
         BigDecimal activityPrice=price.multiply(discount).movePointLeft(2);
         BigDecimal profit=activityPrice.subtract(cost);
@@ -158,7 +156,7 @@ public class PricingController {
             INSERT INTO pricing_records(subject_type,subject_id,suffix,warehouse_id,shop_id,rule_id,goods_cost,packaging,
               suggested,declared,approved,profit,margin_pct,note,created_by,target_profit,discount_pct,activity_price) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,type,id,suffix,xp?null:input.warehouseId(),input.shopId(),input.ruleId(),base,pack,suggested,
-                input.declared(),input.approved(),profit,rate,note,user.id(),target,discount,activityPrice);
+                null,null,profit,rate,note,user.id(),target,discount,activityPrice);
         return ApiResponse.ok(Map.of("suggested",suggested,"price",price,"profit",profit,"marginPct",rate,"cost",cost,"activityPrice",activityPrice,"below",below));
     }
 }

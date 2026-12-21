@@ -57,9 +57,8 @@ public class SalesSpecController {
             throw new IllegalArgumentException("请填写英文数字规格和大于零的用量，最多四位小数");
         if(body.shops()==null || body.shops().isEmpty() || body.shops().size()>100 ||
                 body.shops().stream().anyMatch(Objects::isNull) ||
-                body.shops().stream().map(Shop::id).distinct().count()!=body.shops().size() ||
-                !List.of("JIT","WAREHOUSE").contains(Objects.toString(body.mode(),"")))
-            throw new IllegalArgumentException("请选择不同的店铺和有效的订单模式");
+                body.shops().stream().map(Shop::id).distinct().count()!=body.shops().size())
+            throw new IllegalArgumentException("请选择不同的店铺");
         var rows=db.queryForList("""
             SELECT g.goods_code code,g.goods_name name,i.display_code displayCode,i.generation
             FROM warehouse_goods g JOIN goods_code_issues i ON g.id=i.goods_id
@@ -80,14 +79,14 @@ public class SalesSpecController {
             bindPrefix(shop.id(),prefix,user,request);
             String platform=prefix+"-"+code+"-"+suffix;
             var existing=db.queryForList("""
-                SELECT platform_sku,default_order_mode,status,is_deleted FROM shop_sku_mappings
+                SELECT platform_sku,status,is_deleted FROM shop_sku_mappings
                 WHERE shop_id=? AND sku_id=? FOR UPDATE
                 """,shop.id(),sku);
             if(existing.isEmpty()) {
-                mappings.create(Map.of("shopId",shop.id(),"platformSku",platform,"skuId",sku,"defaultOrderMode",body.mode()),user,request);
+                mappings.create(Map.of("shopId",shop.id(),"platformSku",platform,"skuId",sku),user,request);
             } else {
                 var first=existing.get(0);
-                if(existing.size()!=1 || !platform.equals(first.get("platform_sku")) || !body.mode().equals(first.get("default_order_mode"))
+                if(existing.size()!=1 || !platform.equals(first.get("platform_sku"))
                         || !"ACTIVE".equals(first.get("status")) || Boolean.TRUE.equals(first.get("is_deleted")))
                     throw new IllegalArgumentException("该店已有映射，请核对 "+first.get("platform_sku")+" 的状态与订单模式");
             }

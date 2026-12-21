@@ -10,7 +10,6 @@
           </el-select>
         </el-form-item>
         <el-form-item :label="'每件扣货量（'+item.unit+'）'"><el-input-number v-model="units" :disabled="existing" :min="0.0001" :precision="4" controls-position="right"/></el-form-item>
-        <el-form-item label="订单模式"><el-radio-group v-model="mode"><el-radio-button value="JIT">JIT</el-radio-button><el-radio-button value="WAREHOUSE">仓发</el-radio-button></el-radio-group></el-form-item>
       </el-form>
       <p>内部 SKU　<strong>{{suffix?item.goodsCode+'-'+suffix.toUpperCase():'请填写规格'}}</strong></p>
       <el-table :data="shops" max-height="330" empty-text="没有启用的店铺">
@@ -32,7 +31,7 @@ type Item={id:number;goodsCode:string;goodsName:string;unit:string}
 type Shop={id:number;name:string;prefix:string;fixed:boolean;selected:boolean}
 type Spec={suffix:string;units:number}
 const visible=ref(false),busy=ref(false),item=ref<Item>(),shops=ref<Shop[]>([]),specs=ref<Spec[]>([])
-const suffix=ref(''),units=ref(1),mode=ref('JIT')
+const suffix=ref(''),units=ref(1)
 const selected=computed(()=>shops.value.filter(s=>s.selected))
 const existing=computed(()=>specs.value.some(s=>s.suffix===suffix.value))
 function useSpec(){units.value=Number(specs.value.find(s=>s.suffix===suffix.value)?.units??1)}
@@ -45,7 +44,6 @@ async function open(row:Item){
     specs.value=data.specs
     item.value=row
     suffix.value=''
-    mode.value='JIT'
     units.value=1
     visible.value=true
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
@@ -55,7 +53,7 @@ async function save(){
   if(!/^[a-zA-Z0-9]{1,32}$/.test(suffix.value)||selected.value.some(s=>!s.prefix||!/^[A-Za-z][a-zA-Z0-9]{0,15}$/.test(s.prefix)))return ElMessage.warning('请核对规格和所选店铺前缀，前缀需以字母开头')
   busy.value=true
   try{
-    const body={shops:selected.value.map(({id,prefix})=>({id,prefix})),suffix:suffix.value,units:units.value,mode:mode.value}
+    const body={shops:selected.value.map(({id,prefix})=>({id,prefix})),suffix:suffix.value,units:units.value}
     const result=await api<{internalSku:string}>('/api/warehouse-goods/'+item.value.id+'/sales-specs',{method:'POST',body:JSON.stringify(body)})
     visible.value=false
     ElMessage.success(result.internalSku+' 已关联所选店铺')

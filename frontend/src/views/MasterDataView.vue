@@ -46,7 +46,7 @@
       </div>
       <template #footer>
         <el-button @click="costVisible=false">关闭</el-button>
-        <el-button v-if="user?.permissions.includes('pricing.quote')" type="primary" :disabled="costBusy||!costData?.complete" @click="pricing?.open({type:'SKU',id:costSku.id,label:costSku.internalSku,warehouseId:costData.warehouseId,goodsCost:costData.goodsCost,packageCost:costData.packageCost})">定价与核价</el-button>
+        <el-button v-if="user?.permissions.includes('pricing.quote')" type="primary" :disabled="costBusy||!costData?.complete" @click="pricing?.open({type:'SKU',id:costSku.id,label:costSku.internalSku,warehouseId:costData.warehouseId,goodsCost:costData.goodsCost,packageCost:costData.packageCost})">定价试算</el-button>
         <el-button v-if="canManage" :disabled="costBusy" @click="costVisible=false;openEdit(costSku)">编辑 SKU 与包材</el-button>
       </template>
     </el-dialog>

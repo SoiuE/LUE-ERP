@@ -33,7 +33,6 @@
             <el-option v-for="sku in skus" :key="sku.id" :label="`${sku.internalSku} · ${sku.productName}`" :value="sku.id" style="height:64px"><div class="sku-option"><ProductReferenceImage :reference="skuImages.get(sku.id)" :label="sku.internalSku"/><span>{{ sku.internalSku }} · {{ sku.productName }}</span></div></el-option>
           </el-select>
         </el-form-item>
-        <el-form-item label="默认订单模式"><el-select v-model="defaultOrderMode"><el-option label="JIT（即时履约）" value="JIT" /><el-option label="仓发（WAREHOUSE）" value="WAREHOUSE" /></el-select></el-form-item>
       </el-form>
       <template #footer><el-button @click="visible = false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存映射并重算</el-button></template>
     </el-dialog>
@@ -81,7 +80,7 @@ const resolving = ref(false)
 const resolutionNote = ref('')
 const active = ref<ExceptionItem>()
 const skuId = ref<number>()
-const defaultOrderMode = ref('JIT')
+
 
 async function load() {
   loading.value = true
@@ -136,7 +135,7 @@ async function save() {
   try {
     const result = await api<{ recalculatedRows: number }>(`/api/exceptions/${active.value.id}/map`, {
       method: 'POST',
-      body: JSON.stringify({ skuId: skuId.value, defaultOrderMode: defaultOrderMode.value }),
+      body: JSON.stringify({ skuId: skuId.value }),
     })
     ElMessage.success(`映射已保存，重新匹配 ${result.recalculatedRows} 条记录`)
     visible.value = false

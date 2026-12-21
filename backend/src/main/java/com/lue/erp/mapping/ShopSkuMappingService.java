@@ -12,7 +12,7 @@ import java.util.*;
 
 @Service
 public class ShopSkuMappingService {
-    private static final Set<String> FIELDS = Set.of("shopId", "platformSku", "platformProductId", "platformProductName", "skuId", "defaultOrderMode", "status");
+    private static final Set<String> FIELDS = Set.of("shopId", "platformSku", "platformProductId", "platformProductName", "skuId", "status");
     private final JdbcTemplate jdbc;
     private final AuthService auth;
     private final ObjectMapper mapper;
@@ -33,16 +33,16 @@ public class ShopSkuMappingService {
         String from=" FROM shop_sku_mappings m JOIN shops sh ON sh.id=m.shop_id JOIN skus s ON s.id=m.sku_id";
         Long total=jdbc.queryForObject("SELECT COUNT(*)"+from+where,Long.class,args.toArray());
         List<Object> pageArgs=new ArrayList<>(args);pageArgs.add(safeSize);pageArgs.add((safePage-1)*safeSize);
-        List<Map<String,Object>> items=jdbc.queryForList("SELECT m.id,m.shop_id AS shopId,sh.shop_name AS shopName,m.platform_sku AS platformSku,m.platform_product_id AS platformProductId,m.platform_product_name AS platformProductName,m.sku_id AS skuId,s.internal_sku AS internalSku,s.product_name AS productName,m.default_order_mode AS defaultOrderMode,m.status,m.created_at AS createdAt,m.updated_at AS updatedAt"+from+where+" ORDER BY m.id DESC LIMIT ? OFFSET ?",pageArgs.toArray());
+        List<Map<String,Object>> items=jdbc.queryForList("SELECT m.id,m.shop_id AS shopId,sh.shop_name AS shopName,m.platform_sku AS platformSku,m.platform_product_id AS platformProductId,m.platform_product_name AS platformProductName,m.sku_id AS skuId,s.internal_sku AS internalSku,s.product_name AS productName,(SELECT price FROM selection_listing_prices q WHERE q.shop_id=m.shop_id AND q.sku_id=m.sku_id AND q.platform_sku=m.platform_sku) listingPrice,m.status,m.created_at AS createdAt,m.updated_at AS updatedAt"+from+where+" ORDER BY m.id DESC LIMIT ? OFFSET ?",pageArgs.toArray());
         return Map.of("items",items,"page",safePage,"pageSize",safeSize,"total",total==null?0L:total);
     }
 
     @Transactional
     public Map<String,Object> create(Map<String,Object> body, AuthUser actor, HttpServletRequest request) {
-        Map<String,Object> value=clean(body);value.putIfAbsent("defaultOrderMode","JIT");value.putIfAbsent("status","ACTIVE");validate(value,true);
+        Map<String,Object> value=clean(body);value.putIfAbsent("status","ACTIVE");validate(value,true);
         PlatformSkuRegistry.reserve(jdbc,value.get("shopId"),value.get("platformSku"));
-        jdbc.update("INSERT INTO shop_sku_mappings(shop_id,platform_sku,platform_product_id,platform_product_name,sku_id,default_order_mode,status) VALUES (?,?,?,?,?,?,?)",
-            value.get("shopId"),value.get("platformSku"),value.get("platformProductId"),value.get("platformProductName"),value.get("skuId"),value.get("defaultOrderMode"),value.get("status"));
+        jdbc.update("INSERT INTO shop_sku_mappings(shop_id,platform_sku,platform_product_id,platform_product_name,sku_id,status) VALUES (?,?,?,?,?,?)",
+            value.get("shopId"),value.get("platformSku"),value.get("platformProductId"),value.get("platformProductName"),value.get("skuId"),value.get("status"));
         Long id=jdbc.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
         audit(actor,request,"shop_sku_mapping.create",id,value);
         return Map.of("id",id);
@@ -51,14 +51,14 @@ public class ShopSkuMappingService {
     @Transactional
     public void update(long id, Map<String,Object> body, AuthUser actor, HttpServletRequest request) {
         Map<String,Object> value=clean(body);
-        Map<String,Object> current=jdbc.queryForMap("SELECT shop_id AS shopId,platform_sku AS platformSku,platform_product_id AS platformProductId,platform_product_name AS platformProductName,sku_id AS skuId,default_order_mode AS defaultOrderMode,status FROM shop_sku_mappings WHERE id=? AND is_deleted=FALSE FOR UPDATE",id);
+        Map<String,Object> current=jdbc.queryForMap("SELECT shop_id AS shopId,platform_sku AS platformSku,platform_product_id AS platformProductId,platform_product_name AS platformProductName,sku_id AS skuId,status FROM shop_sku_mappings WHERE id=? AND is_deleted=FALSE FOR UPDATE",id);
         String previous=String.valueOf(current.get("platformSku"));
         String shop=String.valueOf(current.get("shopId"));
         current.putAll(value);validate(current,false);
         if(!previous.equals(current.get("platformSku")) || !shop.equals(String.valueOf(current.get("shopId"))))
             PlatformSkuRegistry.reserve(jdbc,current.get("shopId"),current.get("platformSku"));
-        int changed=jdbc.update("UPDATE shop_sku_mappings SET review_version=review_version+1,shop_id=?,platform_sku=?,platform_product_id=?,platform_product_name=?,sku_id=?,default_order_mode=?,status=? WHERE id=? AND is_deleted=FALSE",
-            current.get("shopId"),current.get("platformSku"),current.get("platformProductId"),current.get("platformProductName"),current.get("skuId"),current.get("defaultOrderMode"),current.get("status"),id);
+        int changed=jdbc.update("UPDATE shop_sku_mappings SET review_version=review_version+1,shop_id=?,platform_sku=?,platform_product_id=?,platform_product_name=?,sku_id=?,status=? WHERE id=? AND is_deleted=FALSE",
+            current.get("shopId"),current.get("platformSku"),current.get("platformProductId"),current.get("platformProductName"),current.get("skuId"),current.get("status"),id);
         if(changed==0)throw new IllegalArgumentException("映射不存在或已删除");
         audit(actor,request,"shop_sku_mapping.update",id,value);
     }
@@ -82,7 +82,6 @@ public class ShopSkuMappingService {
     private void validate(Map<String,Object> value,boolean creating){
         for(String required:List.of("shopId","platformSku","skuId"))if(value.get(required)==null||String.valueOf(value.get(required)).isBlank())throw new IllegalArgumentException(required+" 为必填项");
         if(String.valueOf(value.get("platformSku")).length()>160)throw new IllegalArgumentException("平台 SKU 最长 160 个字符");
-        if(!Set.of("JIT","WAREHOUSE").contains(value.get("defaultOrderMode")))throw new IllegalArgumentException("订单模式只能为 JIT 或 WAREHOUSE");
         if(!Set.of("ACTIVE","INACTIVE").contains(value.get("status")))throw new IllegalArgumentException("映射状态无效");
         Integer shop=jdbc.queryForObject("SELECT COUNT(*) FROM shops WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE",Integer.class,value.get("shopId"));
         if(shop==null||shop==0)throw new IllegalArgumentException("请选择已启用的店铺");

@@ -37,7 +37,7 @@ public class SelectionController {
             "LEFT JOIN warehouse_goods wg ON wg.id=c.goods_id LEFT JOIN warehouses w ON w.id=c.warehouse_id WHERE (?='' OR c.status=? OR (?='PENDING_BIN' AND "+pending+")) AND LOCATE(?,CONCAT_WS(' ', "+XP+",c.title,c.english_title,c.specification,c.source_url,c.source_key,g.name,wg.goods_code,u.display_name))>0";
         long total=db.queryForObject("SELECT COUNT(*)"+from,Long.class,status,status,status,q.trim());
         var items=db.queryForList("SELECT "+XP+" code,c.id,c.title,c.english_title englishTitle,c.source_url url,c.source_key sourceKey,"+
-            "c.category_id categoryId,g.name category,c.specification,c.purchase_price price,c.notes,c.status,IF(c.source_only,1,0) sourceOnly,wg.goods_code goodsCode,w.warehouse_name warehouseName,IF("+pending+",1,0) pendingBin,c.revision,(SELECT COUNT(*) FROM selection_specs sp WHERE sp.candidate_id=c.id) specCount,u.display_name owner,c.updated_at updatedAt"+
+            "c.category_id categoryId,g.name category,c.specification,c.purchase_price price,c.notes,c.status,IF(c.source_only,1,0) sourceOnly,wg.goods_code goodsCode,w.warehouse_name warehouseName,IF("+pending+",1,0) pendingBin,c.revision,c.image_stage imageStage,(SELECT COUNT(*) FROM selection_draft_tasks t WHERE t.candidate_id=c.id AND t.draft_id IS NULL) pendingDrafts,(SELECT COUNT(*) FROM selection_specs sp WHERE sp.candidate_id=c.id) specCount,u.display_name owner,c.updated_at updatedAt"+
             from+" ORDER BY c.id "+("asc".equals(sort)?"ASC":"DESC")+" LIMIT 30 OFFSET ?",status,status,status,q.trim(),(page-1L)*30);
         if(auth.hasPermission(user.id(),"menu.images")&&!items.isEmpty()){
             var byId=new HashMap<Long,Map<String,Object>>();
@@ -148,7 +148,11 @@ public class SelectionController {
 
     public record Photo(Long id,String purpose){}
     public record Draft(long revision,String title,String englishTitle,Long categoryId,String specification,BigDecimal price,String notes,String action,
-                        List<Spec> specs,List<Long> shops,List<Photo> photos,Packing packing){
+                        List<Spec> specs,List<Long> shops,List<Photo> photos,Packing packing,SelectionFlowController.Plan plan){
+        public Draft(long revision,String title,String englishTitle,Long categoryId,String specification,BigDecimal price,String notes,
+                String action,List<Spec> specs,List<Long> shops,List<Photo> photos,Packing packing){
+            this(revision,title,englishTitle,categoryId,specification,price,notes,action,specs,shops,photos,packing,null);
+        }
         public Draft(long revision,String title,String englishTitle,Long categoryId,String specification,BigDecimal price,String notes,
                 String action,List<Spec> specs,List<Long> shops,List<Photo> photos){
             this(revision,title,englishTitle,categoryId,specification,price,notes,action,specs,shops,photos,null);
@@ -156,13 +160,15 @@ public class SelectionController {
     }
     public record Packing(String unit,String pieceUnit,Integer pieces,BigDecimal lengthCm,BigDecimal widthCm,
                           BigDecimal heightCm,BigDecimal weightG){}
-    public record Template(String name,String specification,Packing packing,List<Spec> specs){}
+    public record Template(String name,String specification,Packing packing,List<Spec> specs,Long ruleId,BigDecimal packaging){
+        public Template(String name,String specification,Packing packing,List<Spec> specs){this(name,specification,packing,specs,null,null);}
+    }
     private static final ObjectMapper JSON=new ObjectMapper();
     private static String encode(Object value){
         try{return JSON.writeValueAsString(value);}
         catch(java.io.IOException e){throw new IllegalArgumentException("无法保存包装资料",e);}
     }
-    private static <T> T decode(String value,Class<T> type){
+    static <T> T decode(String value,Class<T> type){
         try{return value==null?null:JSON.readValue(value,type);}
         catch(java.io.IOException e){throw new IllegalStateException("包装资料读取异常",e);}
     }
@@ -194,13 +200,30 @@ public class SelectionController {
         if(name.isEmpty()||spec.isEmpty()||p==null||p.unit().isEmpty())
             throw new IllegalArgumentException("模板需要名称、采购规格和采购单位");
         validateSpecs(input.specs(),true);
+        if(input.ruleId()!=null){
+            auth.requirePermission(user.id(),"pricing.quote");
+            SelectionFlowController.rule(db,input.ruleId());
+        }
         if(db.queryForList("SELECT id FROM goods_categories WHERE id=? AND enabled=TRUE FOR UPDATE",categoryId).isEmpty())
             throw new IllegalArgumentException("请选择启用品类");
         if(!db.queryForList("SELECT id FROM selection_templates WHERE category_id=? AND active_name=?",categoryId,name).isEmpty())
             throw new IllegalArgumentException("同品类已有同名模板，请更换名称或停用旧模板");
         db.update("INSERT INTO selection_templates(category_id,name,payload,created_by) VALUES (?,?,?,?)",
-                categoryId,name,encode(new Template(name,spec,p,input.specs())),user.id());
+                categoryId,name,encode(new Template(name,spec,p,input.specs(),input.ruleId(),input.packaging())),user.id());
         return ApiResponse.ok(db.queryForObject("SELECT LAST_INSERT_ID()",Long.class));
+    }
+
+    @PostMapping("/templates/{id}/bind-price") @Transactional
+    public ApiResponse<Long> bindPrice(@PathVariable long id,@RequestBody SelectionFlowController.Plan plan,@AuthenticationPrincipal AuthUser user){
+        edit(user);
+        auth.requirePermission(user.id(),"selection.templates.manage");
+        auth.requirePermission(user.id(),"pricing.quote");
+        SelectionFlowController.compute(db,new SelectionFlowController.Estimate(null,null,null,plan));
+        var rows=db.queryForList("SELECT CAST(payload AS CHAR CHARACTER SET utf8mb4) FROM selection_templates WHERE id=? AND archived_by IS NULL FOR UPDATE",String.class,id);
+        if(rows.isEmpty())throw new IllegalArgumentException("规格模板已停用或不存在");
+        var t=decode(rows.get(0),Template.class);
+        db.update("UPDATE selection_templates SET payload=? WHERE id=?",encode(new Template(t.name(),t.specification(),t.packing(),t.specs(),plan.ruleId(),plan.packaging())),id);
+        return ApiResponse.ok(id);
     }
 
     @PostMapping("/templates/{id}/archive")
@@ -215,7 +238,7 @@ public class SelectionController {
     @GetMapping("/{id}") @Transactional(readOnly=true)
     public ApiResponse<Map<String,Object>> details(@PathVariable long id,@AuthenticationPrincipal AuthUser user){
         auth.requirePermission(user.id(),"selection.view");
-        var result=db.queryForMap("SELECT revision,CAST(packing AS CHAR CHARACTER SET utf8mb4) packing FROM selection_candidates WHERE id=?",id);
+        var result=db.queryForMap("SELECT revision,image_stage imageStage,image_folder imageFolder,CAST(packing AS CHAR CHARACTER SET utf8mb4) packing FROM selection_candidates WHERE id=?",id);
         result.put("packing",decode((String)result.get("packing"),Packing.class));
         result.put("sources",db.queryForList("""
             SELECT c.id,CONCAT('XP-',LPAD(c.id,GREATEST(6,LENGTH(c.id)),'0')) code,c.source_url url,
@@ -260,6 +283,9 @@ public class SelectionController {
                 WHERE i.candidate_id=? ORDER BY i.position_no
                 """,id));
         }
+        if(auth.hasPermission(user.id(),"pricing.quote"))result.put("snapshot",SelectionFlowController.snapshot(db,id));
+        if(auth.hasPermission(user.id(),"master.shops.view"))
+            result.put("tasks",db.queryForList("SELECT t.id,s.shop_name shopName,t.draft_id draftId,t.completed_at completedAt FROM selection_draft_tasks t JOIN shops s ON s.id=t.shop_id WHERE t.candidate_id=?",id));
         return ApiResponse.ok(result);
     }
 
@@ -325,7 +351,7 @@ public class SelectionController {
         if(!Set.of("SAVE","SUBMIT","WITHDRAW").contains(action))throw new IllegalArgumentException("操作无效");
         int changed;
         if(action.equals("WITHDRAW")){
-            changed=db.update("UPDATE selection_candidates SET status='DRAFT',revision=revision+1,updated_by=? WHERE id=? AND revision=? AND status='READY'",user.id(),id,d.revision());
+            changed=db.update("UPDATE selection_candidates SET status='DRAFT',image_stage=NULL,image_folder=NULL,revision=revision+1,updated_by=? WHERE id=? AND revision=? AND status='READY'",user.id(),id,d.revision());
         }else{
             String title=clean(d.title(),300),en=clean(d.englishTitle(),500),spec=clean(d.specification(),300),notes=clean(d.notes(),1000);
             boolean submit=action.equals("SUBMIT");
@@ -341,6 +367,18 @@ public class SelectionController {
             Packing packing=validate(d.packing());
             if(packing!=null)db.update("UPDATE selection_candidates SET packing=? WHERE id=?",encode(packing),id);
             detailsForSave(id,d,user,submit);
+            if(submit&&d.plan()==null)throw new IllegalArgumentException("提交前请选择定价模板并核对各店铺价格");
+            if(d.plan()==null&&!auth.hasPermission(user.id(),"pricing.quote")&&!db.queryForList("SELECT id FROM selection_candidates WHERE id=? AND price_snapshot IS NOT NULL",id).isEmpty())
+                throw new IllegalArgumentException("该草稿已有店铺定价，需要定价权限才能修改");
+            String snapshot=null;
+            if(d.plan()!=null){
+                auth.requirePermission(user.id(),"pricing.quote");
+                var quote=SelectionFlowController.compute(db,new SelectionFlowController.Estimate(d.price(),d.shops(),d.specs(),d.plan()));
+                if(submit&&quote.lines().isEmpty())throw new IllegalArgumentException("请先完成店铺定价");
+                snapshot=encode(quote);
+            }
+            db.update("UPDATE selection_candidates SET price_snapshot=?,image_stage=?,image_folder=NULL,image_operator=NULL,image_updated_at=NULL WHERE id=?",
+                snapshot,submit?"PENDING":null,id);
             changed=db.update("""
                 UPDATE selection_candidates SET title=?,english_title=?,category_id=?,specification=?,purchase_price=?,notes=?,
                   status=?,updated_by=?,revision=revision+1 WHERE id=? AND revision=? AND status='DRAFT'

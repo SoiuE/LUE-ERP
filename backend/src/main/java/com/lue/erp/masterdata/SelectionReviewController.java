@@ -74,6 +74,7 @@ public class SelectionReviewController {
             SELECT id FROM selection_candidates WHERE id=? AND revision=? AND status='READY'
             AND goods_id IS NULL FOR UPDATE
             """,id,input.revision()).isEmpty())throw new IllegalArgumentException("选品已处理或发生变化，请刷新");
+        SelectionFlowController.requireProcessed(db,id);
         var rows=db.queryForList(MATCH+" AND g.id=? FOR UPDATE",id,input.goodsId());
         if(rows.size()!=1||!Objects.equals(input.goodsCode(),rows.get(0).get("goodsCode"))
                 ||!Objects.equals(input.unit(),rows.get(0).get("unit")))
@@ -109,7 +110,11 @@ public class SelectionReviewController {
             """,id,input.revision());
         if(rows.isEmpty())throw new IllegalArgumentException("该选品已处理或资料有变化，请刷新");
         Map<String,Object> result=Map.of("status","DRAFT");
-        if(approve)result=create(id,rows.get(0),input,user,request);
+        if(approve){
+            SelectionFlowController.requireProcessed(db,id);
+            auth.requirePermission(user.id(),"pricing.quote");
+            result=create(id,rows.get(0),input,user,request);
+        }else db.update("UPDATE selection_candidates SET image_stage=NULL,image_folder=NULL WHERE id=?",id);
         db.update("""
             INSERT INTO selection_reviews(candidate_id,revision,reviewer_id,decision,reason)
             VALUES (?,?,?,?,?)
@@ -144,6 +149,7 @@ public class SelectionReviewController {
             var generated=sales.generate(good,new SalesSpecController.Input((String)spec.get("suffix"),(BigDecimal)spec.get("units"),
                     input.shops(),input.mode()),user,request).data();
             skuIds.add(generated.get("skuId"));
+            SelectionFlowController.bind(db,id,input.revision()+1,(String)spec.get("suffix"),generated.get("skuId"));
             db.update("UPDATE skus SET length=?,width=?,height=? WHERE id=?",spec.get("length_cm"),
                     spec.get("width_cm"),spec.get("height_cm"),generated.get("skuId"));
         }

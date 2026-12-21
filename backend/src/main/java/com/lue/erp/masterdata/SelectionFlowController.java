@@ -1,0 +1,198 @@
+package com.lue.erp.masterdata;
+
+import com.lue.erp.auth.AuthService;
+import com.lue.erp.auth.AuthUser;
+import com.lue.erp.common.api.ApiResponse;
+import org.springframework.jdbc.core.JdbcTemplate;
+import org.springframework.security.core.annotation.AuthenticationPrincipal;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.web.bind.annotation.*;
+import java.math.*;
+import java.util.*;
+
+@RestController
+@RequestMapping("/api/selection/flow")
+public class SelectionFlowController {
+    private final JdbcTemplate db;
+    private final AuthService auth;
+    public SelectionFlowController(JdbcTemplate db,AuthService auth){this.db=db;this.auth=auth;}
+    public record Change(long shopId,String suffix,BigDecimal price){}
+    public record Plan(Long ruleId,BigDecimal packaging,List<Change> overrides){}
+    public record Line(long shopId,String suffix,BigDecimal suggested,BigDecimal price){}
+    public record Snapshot(Plan plan,List<Line> lines){}
+    public record Estimate(BigDecimal price,List<Long> shops,List<SelectionController.Spec> specs,Plan plan){}
+    public record Progress(long revision,String stage,String folder){}
+    public record Claim(long revision,String claimKey){}
+    public record Receipt(long revision,String draftId,String claimKey){}
+    private static void check(boolean ok,String message){if(!ok)throw new IllegalArgumentException(message);}
+    private void worker(AuthUser u){auth.requirePermission(u.id(),"selection.robot");}
+    @GetMapping("/rules")
+    public ApiResponse<?> rules(@AuthenticationPrincipal AuthUser u){
+        auth.requirePermission(u.id(),"pricing.quote");
+        auth.requirePermission(u.id(),"selection.view");
+        return ApiResponse.ok(db.queryForList("""
+            SELECT r.id,r.name,r.version_no versionNo,r.discount_pct discount,r.target_profit targetProfit,r.fixed_cost fixedCost
+            FROM pricing_rules r WHERE r.discount_pct IS NOT NULL AND NOT EXISTS
+            (SELECT 1 FROM pricing_rules n WHERE n.name=r.name AND n.version_no>r.version_no) ORDER BY r.name
+            """));
+    }
+    static Map<String,Object> rule(JdbcTemplate db,long id){
+        var rows=db.queryForList("""
+            SELECT * FROM pricing_rules r WHERE id=? AND discount_pct>0 AND NOT EXISTS
+            (SELECT 1 FROM pricing_rules n WHERE n.name=r.name AND n.version_no>r.version_no)
+            """,id);
+        check(!rows.isEmpty(),"定价模板已更新或不可用，请重新选择并核对价格");
+        return rows.get(0);
+    }
+    static Snapshot compute(JdbcTemplate db,Estimate e){
+        var p=e.plan();
+        check(p!=null&&p.ruleId()!=null,"请选择定价模板");
+        var r=rule(db,p.ruleId());
+        var pack=Objects.requireNonNullElse(p.packaging(),BigDecimal.ZERO);
+        check(pack.signum()>=0&&pack.scale()<=4&&pack.precision()<=14,"请核对单件包装费");
+        var lines=new ArrayList<Line>();
+        var edits=new HashMap<String,BigDecimal>();
+        if(p.overrides()!=null)for(var c:p.overrides()){
+            check(c!=null&&c.price()!=null&&c.price().signum()>0&&c.price().scale()<=2&&c.price().compareTo(BigDecimal.TEN.pow(16))<0,"修改价必须大于零且最多两位小数");
+            check(edits.put(c.shopId()+":"+c.suffix(),c.price())==null,"请勿重复改价");
+        }
+        if(e.price()!=null&&e.specs()!=null&&e.shops()!=null){
+            check(e.shops().size()<=200&&e.specs().size()<=100,"规格或店铺数量超限");
+            for(var s:e.specs()){
+                check(s!=null&&s.units()!=null&&s.units().signum()>0&&s.suffix()!=null&&s.suffix().matches("[a-zA-Z0-9]{1,32}"),"请补齐销售规格后缀及用量");
+                var base=e.price().multiply(s.units()).setScale(4,RoundingMode.HALF_UP);
+                var amount=base.add(pack).add((BigDecimal)r.get("fixed_cost")).add((BigDecimal)r.get("target_profit"));
+                String rounding=r.get("rounding").toString();
+                var suggested=amount.movePointRight(2).divide((BigDecimal)r.get("discount_pct"),
+                    "TENTH".equals(rounding)?1:2,"NEAREST".equals(rounding)?RoundingMode.HALF_UP:RoundingMode.CEILING);
+                for(var shop:e.shops()){
+                    check(shop!=null,"请选择有效店铺");
+                    var price=Objects.requireNonNullElse(edits.remove(shop+":"+s.suffix()),suggested);
+                    check(price.signum()>0&&price.compareTo(BigDecimal.TEN.pow(16))<0,"请核对定价范围");
+                    lines.add(new Line(shop,s.suffix(),suggested,price));
+                }
+            }
+        }
+        check(edits.isEmpty(),"店铺或规格已变化，请重新核对改价");
+        return new Snapshot(p,lines);
+    }
+    @PostMapping("/estimate")
+    public ApiResponse<Snapshot> estimate(@RequestBody Estimate e,@AuthenticationPrincipal AuthUser u){
+        auth.requirePermission(u.id(),"selection.edit");
+        auth.requirePermission(u.id(),"pricing.quote");
+        return ApiResponse.ok(compute(db,e));
+    }
+    static void requireProcessed(JdbcTemplate db,long id){
+        check(!db.queryForList("SELECT id FROM selection_candidates WHERE id=? AND image_stage='PROCESSED' AND price_snapshot IS NOT NULL",id).isEmpty(),
+            "请先完成定价、图片采集及处理。旧待审记录请撤回补齐后重新提交");
+    }
+    static void bind(JdbcTemplate db,long id,long rev,String suffix,Object sku){
+        var snapshot=snapshot(db,id);
+        for(var line:snapshot.lines())if(line.suffix().equals(suffix)){
+            int n=db.update("""
+                INSERT INTO selection_listing_prices(candidate_id,revision,shop_id,sku_id,platform_sku,price)
+                SELECT ?,?,shop_id,sku_id,platform_sku,? FROM shop_sku_mappings
+                WHERE shop_id=? AND sku_id=? AND status='ACTIVE' AND is_deleted=FALSE
+                """,id,rev,line.price(),line.shopId(),sku);
+            check(n==1,"店铺 SKU 映射不唯一，已取消建档");
+            db.update("INSERT IGNORE INTO selection_draft_tasks(candidate_id,shop_id,revision) VALUES(?,?,?)",id,line.shopId(),rev);
+        }
+    }
+    static Snapshot snapshot(JdbcTemplate db,long id){
+        return SelectionController.decode(db.queryForObject("SELECT CAST(price_snapshot AS CHAR CHARACTER SET utf8mb4) FROM selection_candidates WHERE id=?",String.class,id),Snapshot.class);
+    }
+    @GetMapping("/images") @Transactional(readOnly=true)
+    public ApiResponse<?> images(@RequestParam(defaultValue="0") long after,@AuthenticationPrincipal AuthUser u){
+        worker(u);
+        var rows=db.queryForList("""
+            SELECT id,revision,source_url url,title,english_title englishTitle,specification,image_stage stage,image_folder folder
+            FROM selection_candidates WHERE id>? AND status='READY' AND image_stage IN ('PENDING','COLLECTED')
+            ORDER BY id LIMIT 50
+            """,after);
+        for(var row:rows){
+            long id=((Number)row.get("id")).longValue();
+            row.put("prices",snapshot(db,id).lines());
+            row.put("specs",specs(id));
+        }
+        return ApiResponse.ok(rows);
+    }
+    private List<Map<String,Object>> specs(long id){
+        return db.queryForList("SELECT suffix,units,length_cm lengthCm,width_cm widthCm,height_cm heightCm FROM selection_specs WHERE candidate_id=? ORDER BY position_no",id);
+    }
+    @PostMapping("/images/{id}") @Transactional
+    public ApiResponse<?> progress(@PathVariable long id,@RequestBody Progress input,@AuthenticationPrincipal AuthUser u){
+        worker(u);
+        String folder=Objects.toString(input.folder(),"").trim();
+        check(!folder.isEmpty()&&folder.length()<=500,"请提供本地文件夹路径");
+        var rows=db.queryForList("SELECT image_stage,image_folder FROM selection_candidates WHERE id=? AND revision=? AND status='READY' FOR UPDATE",id,input.revision());
+        check(!rows.isEmpty(),"任务已失效，请重新取数");
+        var old=rows.get(0);
+        if(Objects.equals(input.stage(),old.get("image_stage"))&&folder.equals(old.get("image_folder")))return ApiResponse.ok(input.stage());
+        check(("PENDING".equals(old.get("image_stage"))&&"COLLECTED".equals(input.stage()))||
+            ("COLLECTED".equals(old.get("image_stage"))&&"PROCESSED".equals(input.stage())),"不能跳步或回退图片状态");
+        db.update("UPDATE selection_candidates SET image_stage=?,image_folder=?,image_operator=?,image_updated_at=NOW() WHERE id=?",input.stage(),folder,u.id(),id);
+        return ApiResponse.ok(input.stage());
+    }
+    @GetMapping("/drafts") @Transactional(readOnly=true)
+    public ApiResponse<?> drafts(@RequestParam(defaultValue="0") long after,@AuthenticationPrincipal AuthUser u){
+        worker(u);
+        var rows=db.queryForList("""
+            SELECT t.id taskId,t.candidate_id candidateId,t.shop_id shopId,t.revision,IF(t.claim_key IS NULL,0,1) claimed,s.shop_name shopName,s.shop_identifier shopIdentifier,
+              c.title,c.english_title englishTitle,c.source_url url,c.image_folder folder,c.specification
+            FROM selection_draft_tasks t JOIN selection_candidates c ON c.id=t.candidate_id
+            JOIN shops s ON s.id=t.shop_id AND s.status='ACTIVE' AND s.is_deleted=FALSE
+            WHERE t.id>? AND t.draft_id IS NULL AND c.status='APPROVED' AND c.image_stage='PROCESSED' AND c.revision=t.revision
+            ORDER BY t.id LIMIT 50
+            """,after);
+        for(var row:rows){
+            var prices=db.queryForList("""
+                SELECT p.price,p.platform_sku platformSku,s.internal_sku internalSku,s.specification,s.length lengthCm,s.width widthCm,s.height heightCm,
+                EXISTS(SELECT 1 FROM shop_sku_mappings m WHERE m.sku_id=p.sku_id AND m.shop_id=p.shop_id
+                 AND m.platform_sku=p.platform_sku AND m.is_deleted=FALSE AND m.status='ACTIVE') mapped
+                FROM selection_listing_prices p JOIN skus s ON s.id=p.sku_id AND s.status='ACTIVE' AND s.is_deleted=FALSE
+                WHERE p.candidate_id=? AND p.shop_id=? ORDER BY p.sku_id
+                """,row.get("candidateId"),row.get("shopId"));
+            var specs=specs(((Number)row.get("candidateId")).longValue());
+            if(prices.size()==specs.size()&&!prices.isEmpty()&&prices.stream().allMatch(p->"1".equals(p.get("mapped").toString())||Boolean.TRUE.equals(p.get("mapped")))){
+                row.put("skus",prices);
+                row.put("specs",specs);
+            }else row.put("blocked",true);
+        }
+        return ApiResponse.ok(rows);
+    }
+    @PostMapping("/drafts/{taskId}/claim") @Transactional
+    public ApiResponse<?> claim(@PathVariable long taskId,@RequestBody Claim input,@AuthenticationPrincipal AuthUser u){
+        worker(u);
+        check(input.claimKey()!=null&&input.claimKey().matches("[A-Za-z0-9_-]{12,100}"),"请使用本次执行的唯一编号");
+        var rows=db.queryForList("""
+            SELECT t.claim_key,t.claimed_by FROM selection_draft_tasks t
+            JOIN selection_candidates c ON c.id=t.candidate_id AND t.revision=c.revision
+            JOIN shops sh ON sh.id=t.shop_id AND sh.is_deleted=FALSE AND sh.status='ACTIVE'
+            WHERE t.id=? AND t.revision=? AND t.draft_id IS NULL AND c.status='APPROVED' AND c.image_stage='PROCESSED'
+            AND NOT EXISTS(SELECT 1 FROM selection_listing_prices p WHERE p.candidate_id=t.candidate_id AND p.shop_id=t.shop_id
+              AND NOT EXISTS(SELECT 1 FROM shop_sku_mappings m JOIN skus s ON s.id=m.sku_id AND s.status='ACTIVE' AND s.is_deleted=FALSE
+                WHERE m.sku_id=p.sku_id AND m.shop_id=p.shop_id AND m.platform_sku=p.platform_sku AND m.is_deleted=FALSE AND m.status='ACTIVE'))
+            FOR UPDATE
+            """,taskId,input.revision());
+        check(!rows.isEmpty(),"任务已结束或店铺与 SKU 已变化");
+        var row=rows.get(0);
+        if(row.get("claim_key")!=null){
+            check(input.claimKey().equals(row.get("claim_key"))&&Objects.equals(u.id(),row.get("claimed_by")),"已有其他执行领取，请核对任务记录");
+            return ApiResponse.ok("RESUME");
+        }
+        db.update("UPDATE selection_draft_tasks SET claim_key=?,claimed_by=?,claimed_at=NOW() WHERE id=?",input.claimKey(),u.id(),taskId);
+        return ApiResponse.ok("CLAIMED");
+    }
+    @PostMapping("/drafts/{taskId}") @Transactional
+    public ApiResponse<?> receipt(@PathVariable long taskId,@RequestBody Receipt input,@AuthenticationPrincipal AuthUser u){
+        worker(u);
+        String key=Objects.toString(input.draftId(),"").trim();
+        check(!key.isEmpty()&&key.length()<=160,"请提供平台草稿编号");
+        var rows=db.queryForList("SELECT draft_id FROM selection_draft_tasks WHERE id=? AND revision=? AND claimed_by=? AND BINARY claim_key=BINARY ? FOR UPDATE",taskId,input.revision(),u.id(),input.claimKey());
+        check(!rows.isEmpty(),"无有效草稿任务");
+        var prior=rows.get(0).get("draft_id");
+        check(prior==null||key.equals(prior),"已关联其他草稿，请核实");
+        if(prior==null)db.update("UPDATE selection_draft_tasks SET draft_id=?,completed_by=?,completed_at=NOW() WHERE id=?",key,u.id(),taskId);
+        return ApiResponse.ok(key);
+    }
+}

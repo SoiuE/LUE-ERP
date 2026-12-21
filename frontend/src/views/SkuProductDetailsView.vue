@@ -27,7 +27,7 @@
         <div class="table-card">
           <el-table :data="sku.mappings || []" empty-text="该 SKU 暂无店铺映射">
             <el-table-column prop="shopName" label="店铺"/><el-table-column prop="platformSku" label="平台 SKU"/>
-            <el-table-column prop="platformProductName" label="平台商品名称"/><el-table-column prop="defaultOrderMode" label="订单模式"/>
+            <el-table-column prop="platformProductName" label="平台商品名称"/><el-table-column prop="listingPrice" label="店铺定价（元）"/>
             <el-table-column label="状态"><template #default="s">{{ s.row.status==='ACTIVE'?'启用':'停用' }}</template></el-table-column>
             <el-table-column v-if="canMap" label="操作" width="150"><template #default="s"><el-button link type="primary" @click="openMapping(s.row)">编辑</el-button><el-button v-if="s.row.status==='ACTIVE'" link type="warning" @click="deactivateMapping(s.row)">停用</el-button></template></el-table-column>
           </el-table>
@@ -90,7 +90,6 @@
         <el-form-item label="平台 SKU" required><el-input v-model="mappingForm.platformSku" maxlength="160"/></el-form-item>
         <el-form-item label="平台商品 ID"><el-input v-model="mappingForm.platformProductId" maxlength="160"/></el-form-item>
         <el-form-item label="平台商品名称"><el-input v-model="mappingForm.platformProductName" maxlength="255"/></el-form-item>
-        <el-form-item label="默认订单模式"><el-select v-model="mappingForm.defaultOrderMode"><el-option label="JIT" value="JIT"/><el-option label="WAREHOUSE" value="WAREHOUSE"/></el-select></el-form-item>
       </el-form>
       <template #footer><el-button @click="mappingDialog=false">取消</el-button><el-button type="primary" :loading="saving" @click="saveMapping">保存</el-button></template>
     </el-dialog>
@@ -110,7 +109,7 @@ import {formatChinaDateTime} from '../utils/chinaTime'
 type Goods={id:number;goodsCode:string;goodsName:string;specification?:string;unit:string}
 type Line={id:number;goodsCode:string;goodsName:string;warehouseGoodsId:number;quantity:number;unit:string;substituteForItemId:number|null;note?:string}
 type Version={id:number;versionNo:number;status:string;effectiveFrom?:string;effectiveTo?:string;changeReason:string;createdAt:string;createdBy:number;deactivationReason?:string;deactivatedAt?:string;items:Line[]}
-type Mapping={id:number;shopId:number;shopName:string;shopIdentifier:string;skuId:number;platformSku:string;platformProductId?:string;platformProductName?:string;defaultOrderMode:string;status:string}
+type Mapping={id:number;shopId:number;shopName:string;shopIdentifier:string;skuId:number;platformSku:string;platformProductId?:string;platformProductName?:string;listingPrice?:number;status:string}
 type Sku={id:number;internalSku:string;productName:string;goodsCodes?:string;compositionPrice?:number;priceBasis?:string;length?:number;width?:number;height?:number;specification?:string;status:string;note?:string;mappings?:Mapping[]}
 type Preview={versionNo:number;salesQuantity:number;effectiveDate:string;items:Array<Line&{requiredQuantity:number;alternatives:Array<Line&{requiredQuantity:number}>}>}
 type ComponentRow={key:string;warehouseGoodsId?:number;quantity:number;parentKey:string|null;note:string}
@@ -126,7 +125,7 @@ const skuImages=useProductReferences('SKU'),goodsImages=useProductReferences('WA
 const loading=ref(false),loadError=ref(''),saving=ref(false),versionDialog=ref(false),mappingDialog=ref(false),mappingEditing=ref<Mapping>()
 const previewQty=ref(1),previewDate=ref(''),previewLoading=ref(false),previewResult=ref<Preview>()
 const versionForm=reactive({effectiveFrom:'',effectiveTo:'',status:'ACTIVE',changeReason:'',items:[] as ComponentRow[]})
-const mappingForm=reactive({shopId:undefined as number|undefined,platformSku:'',platformProductId:'',platformProductName:'',defaultOrderMode:'JIT'})
+const mappingForm=reactive({shopId:undefined as number|undefined,platformSku:'',platformProductId:'',platformProductName:''})
 const primaryRows=computed(()=>versionForm.items.filter(x=>!x.parentKey))
 let nextKey=0
 function newComponent():ComponentRow{return {key:String(++nextKey),warehouseGoodsId:undefined,quantity:1,parentKey:null,note:''}}
@@ -148,7 +147,7 @@ async function saveVersion(){
 }
 async function deactivateVersion(v:Version){try{const {value}=await ElMessageBox.prompt('请输入停用原因。历史版本及其明细将保留。','停用组成清单版本',{inputPattern:/\S+/,inputErrorMessage:'停用原因必填'});await api(`/api/skus/${skuId.value}/compositions/${v.id}/deactivate`,{method:'POST',body:JSON.stringify({reason:value})});ElMessage.success('版本已停用');previewResult.value=undefined;await loadVersions()}catch(e){if(e!=='cancel'&&e!=='close')ElMessage.error(message(e))}}
 async function preview(versionId?:number){previewResult.value=undefined;previewLoading.value=true;try{const p=new URLSearchParams({quantity:String(previewQty.value)});if(previewDate.value)p.set('date',previewDate.value);if(versionId)p.set('versionId',String(versionId));previewResult.value=await api<Preview>(`/api/skus/${skuId.value}/compositions/preview?${p}`)}catch(e){ElMessage.error(message(e))}finally{previewLoading.value=false}}
-async function openMapping(row?:Mapping){try{shops.value=await allPages<Shop>('/api/master/shops?status=ACTIVE');if(row&&!shops.value.some(x=>x.id===row.shopId))shops.value.push({id:row.shopId,shopName:row.shopName,shopIdentifier:row.shopIdentifier});mappingEditing.value=row;Object.assign(mappingForm,row?{shopId:row.shopId,platformSku:row.platformSku,platformProductId:row.platformProductId||'',platformProductName:row.platformProductName||'',defaultOrderMode:row.defaultOrderMode}:{shopId:undefined,platformSku:'',platformProductId:'',platformProductName:'',defaultOrderMode:'JIT'});mappingDialog.value=true}catch(e){ElMessage.error(message(e))}}
+async function openMapping(row?:Mapping){try{shops.value=await allPages<Shop>('/api/master/shops?status=ACTIVE');if(row&&!shops.value.some(x=>x.id===row.shopId))shops.value.push({id:row.shopId,shopName:row.shopName,shopIdentifier:row.shopIdentifier});mappingEditing.value=row;Object.assign(mappingForm,row?{shopId:row.shopId,platformSku:row.platformSku,platformProductId:row.platformProductId||'',platformProductName:row.platformProductName||''}:{shopId:undefined,platformSku:'',platformProductId:'',platformProductName:''});mappingDialog.value=true}catch(e){ElMessage.error(message(e))}}
 async function saveMapping(){if(!mappingForm.shopId||!mappingForm.platformSku.trim()){ElMessage.warning('请选择店铺并填写平台 SKU');return}saving.value=true;try{const b={...mappingForm,skuId:skuId.value};const id=mappingEditing.value?.id;await api(id?`/api/shop-sku-mappings/${id}`:'/api/shop-sku-mappings',{method:id?'PUT':'POST',body:JSON.stringify(b)});mappingDialog.value=false;ElMessage.success('店铺映射已保存');await loadDetails()}catch(e){ElMessage.error(message(e))}finally{saving.value=false}}
 async function deactivateMapping(m:Mapping){try{await ElMessageBox.confirm(`停用平台 SKU ${m.platformSku} 的映射？`,'确认停用',{type:'warning'});await api(`/api/shop-sku-mappings/${m.id}/deactivate`,{method:'POST'});await loadDetails()}catch(e){if(e!=='cancel'&&e!=='close')ElMessage.error(message(e))}}
 </script>

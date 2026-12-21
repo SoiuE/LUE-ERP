@@ -82,7 +82,7 @@ class WarehouseGoodsAcceptanceTest {
         db.update("INSERT INTO roles(id,code,name) VALUES (1,'ADMIN','Administrator')");
         db.update("INSERT INTO users(id,username,password_hash,display_name) VALUES (1,'acceptance','unused','Acceptance'),(2,'denied','unused','Denied')");
         db.update("INSERT INTO user_roles(user_id,role_id) VALUES (1,1)");
-        for(String p:List.of("master.shops.view","master.skus.view","master.mappings.view","master.data.manage"))db.update("INSERT INTO permissions(code,name,type) VALUES (?,?,'API')",p,p);
+        for(String p:List.of("menu.imports","button.imports.manage","master.shops.view","master.skus.view","master.mappings.view","master.data.manage"))db.update("INSERT INTO permissions(code,name,type) VALUES (?,?,'API')",p,p);
         db.update("INSERT INTO role_permissions(role_id,permission_id) SELECT 1,id FROM permissions");
         db.update("INSERT INTO skus(id,internal_sku,product_name,purchase_price) VALUES (1,'LEGACY','Legacy SKU',12.3456)");
         // V19 intentionally clears retired SKU inventory. Seed the preservation fixture
@@ -591,6 +591,39 @@ class WarehouseGoodsAcceptanceTest {
         });
     }
 
+    private org.springframework.mock.web.MockMultipartFile orders52(String platform,String second){
+        try(var workbook=new org.apache.poi.xssf.usermodel.XSSFWorkbook();var out=new java.io.ByteArrayOutputStream()){
+            var sheet=workbook.createSheet("订单");
+            var header=sheet.createRow(0);
+            var names=List.of("店铺标识","平台订单号","平台 SKU","订单模式","数量","销售收入（元）","订单日期");
+            for(int i=0;i<names.size();i++)header.createCell(i).setCellValue(names.get(i));
+            for(int i=1;i<=2;i++){
+                var row=sheet.createRow(i);
+                var cells=List.of("A","v52-test-"+i,platform,i==1?"JIT":second,"1","50","2026-12-21");
+                for(int j=0;j<cells.size();j++)row.createCell(j).setCellValue(cells.get(j));
+            }
+            workbook.write(out);
+            return new org.springframework.mock.web.MockMultipartFile("file","modes.xlsx","application/octet-stream",out.toByteArray());
+        }catch(java.io.IOException e){throw new IllegalStateException(e);}
+    }
+    private SelectionFlowController.Plan plan52(){
+        var pricing=new PricingController(db,context.getBean(AuthService.class),controller);
+        long rid=pricing.rule(new PricingController.Rule("F"+UUID.randomUUID(),BigDecimal.ONE,BigDecimal.valueOf(70),BigDecimal.ZERO,"CENT",null),admin).data();
+        return new SelectionFlowController.Plan(rid,BigDecimal.ZERO,List.of());
+    }
+    private void processed(long id,long revision){
+        var flow=new SelectionFlowController(db,context.getBean(AuthService.class));
+        assertTrue(flow.images(0,admin).data().toString().contains("PENDING"));
+        var first=new SelectionFlowController.Progress(revision,"COLLECTED","test");
+        var last=new SelectionFlowController.Progress(revision,"PROCESSED","test-final");
+        assertThrows(AccessDeniedException.class,()->flow.progress(id,first,denied));
+        assertThrows(IllegalArgumentException.class,()->flow.progress(id,last,admin));
+        assertThrows(IllegalArgumentException.class,()->flow.progress(id,new SelectionFlowController.Progress(revision-1,"COLLECTED","test"),admin));
+        flow.progress(id,first,admin);
+        flow.progress(id,first,admin);
+        flow.progress(id,last,admin);
+        flow.progress(id,last,admin);
+    }
     @Test void selectionReviewCreatesOneSharedGoodsRecord(){
         var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
         tx.executeWithoutResult(status->{
@@ -610,13 +643,39 @@ class WarehouseGoodsAcceptanceTest {
                 long id=db.queryForObject("SELECT id FROM selection_candidates WHERE source_url=?",Long.class,url);
                 for(int rev:List.of(0,2)){
                     desk.save(id,new SelectionController.Draft(rev,"贴纸","Stickers",category,"500 贴",new BigDecimal("2.25"),"","SUBMIT",
-                        specs,List.of(1L,2L),List.of(new SelectionController.Photo(asset,"REFERENCE"),new SelectionController.Photo(asset,"FINAL"))),admin);
+                        specs,List.of(1L,2L),List.of(new SelectionController.Photo(asset,"REFERENCE"),new SelectionController.Photo(asset,"FINAL")),null,new SelectionFlowController.Plan(plan52().ruleId(),BigDecimal.ZERO,List.of(new SelectionFlowController.Change(1L,"2Rolls",new BigDecimal("11.99"))))),admin);
                     if(rev==0)review.review(id,new SelectionReviewController.Review(1,"RETURN","改标题",null,null,null,null),admin,request);
                 }
                 var input=new SelectionReviewController.Review(3,"APPROVE","",1L,"卷","JIT",
                     List.of(new SalesSpecController.Shop(1,"A"),new SalesSpecController.Shop(2,"B")));
                 assertThrows(AccessDeniedException.class,()->review.review(id,input,denied,request));
+                assertThrows(IllegalArgumentException.class,()->SelectionFlowController.requireProcessed(db,id));
+                processed(id,3);
                 var result=review.review(id,input,admin,request).data();
+                if(n==1){
+                    var orders=new com.lue.erp.orders.OrderController(db,context.getBean(AuthService.class),new ObjectMapper().findAndRegisterModules(),
+                        org.mockito.Mockito.mock(com.lue.erp.profits.ProfitCalculationService.class));
+                    String platform=db.queryForObject("SELECT platform_sku FROM selection_listing_prices WHERE candidate_id=? AND shop_id=1 ORDER BY sku_id LIMIT 1",String.class,id);
+                    assertThrows(IllegalArgumentException.class,()->orders.upload(orders52(platform,""),admin,request));
+                    orders.upload(orders52(platform,"WAREHOUSE"),admin,request);
+                    assertEquals(2,db.queryForObject("SELECT COUNT(DISTINCT order_mode) FROM order_summaries WHERE platform_sku=? AND sku_id IS NOT NULL",Integer.class,platform));
+                }
+                var flow=new SelectionFlowController(db,context.getBean(AuthService.class));
+                assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM shop_sku_mappings WHERE platform_sku LIKE '%XPQ-%' AND default_order_mode IS NOT NULL",Integer.class));
+                assertEquals(0,new BigDecimal("11.99").compareTo(db.queryForObject("SELECT price FROM selection_listing_prices WHERE candidate_id=? AND shop_id=1 AND platform_sku LIKE '%2Rolls'",BigDecimal.class,id)));
+                assertEquals(0,new BigDecimal("7.86").compareTo(db.queryForObject("SELECT price FROM selection_listing_prices WHERE candidate_id=? AND shop_id=2 AND platform_sku LIKE '%2Rolls'",BigDecimal.class,id)));
+                var task=db.queryForObject("SELECT id FROM selection_draft_tasks WHERE candidate_id=? AND shop_id=1",Long.class,id);
+                assertTrue(flow.drafts(0,admin).data().toString().contains("11.99"));
+                var claim=new SelectionFlowController.Claim(4,"test_worker_52");
+                assertEquals("CLAIMED",flow.claim(task,claim,admin).data());
+                assertEquals("RESUME",flow.claim(task,claim,admin).data());
+                assertThrows(IllegalArgumentException.class,()->flow.claim(task,new SelectionFlowController.Claim(4,"test_worker_53"),admin));
+                assertThrows(IllegalArgumentException.class,()->flow.receipt(task,new SelectionFlowController.Receipt(4,"test-"+id,"unrelated_key"),admin));
+                var receipt=new SelectionFlowController.Receipt(4,"test-"+id,claim.claimKey());
+                flow.receipt(task,receipt,admin);
+                flow.receipt(task,receipt,admin);
+                assertThrows(IllegalArgumentException.class,()->flow.receipt(task,new SelectionFlowController.Receipt(4,"other",claim.claimKey()),admin));
+                assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM selection_draft_tasks WHERE candidate_id=? AND draft_id IS NULL",Integer.class,id));
                 assertEquals("XPQ-000"+n,result.get("goodsCode"));
                 assertEquals(n==1,result.get("assigned"));
                 if(n==1){
@@ -624,7 +683,8 @@ class WarehouseGoodsAcceptanceTest {
                     desk.add(new SelectionController.Batch(List.of(other)),admin);
                     long second=db.queryForObject("SELECT id FROM selection_candidates WHERE source_url=?",Long.class,other);
                     desk.save(second,new SelectionController.Draft(0,"同款","Same",category,"500 贴",new BigDecimal("1.75"),"","SUBMIT",
-                            specs,List.of(1L),List.of()),admin);
+                            specs,List.of(1L),List.of(),null,plan52()),admin);
+                    processed(second,1);
                     var match=review.matches(second,"XPQ-0001",admin).data().get(0);
                     assertEquals(result.get("goodsId"),match.get("id"));
                     long good=((Number)match.get("id")).longValue();
@@ -727,8 +787,8 @@ class WarehouseGoodsAcceptanceTest {
             var input=new PricingController.Quote(rid,1L,null,"",new BigDecimal("0.2"),BigDecimal.TEN,BigDecimal.valueOf(8),"测试",new BigDecimal("4.5"),true,BigDecimal.valueOf(2),BigDecimal.valueOf(70));
             var result=pricing.quote("SKU",sku,input,admin).data();
             assertEquals(new BigDecimal("10.00"),result.get("suggested"));
-            assertEquals(new BigDecimal("0.6000"),result.get("profit"));
-            assertEquals(new BigDecimal("10.7143"),result.get("marginPct"));
+            assertEquals(new BigDecimal("2.0000"),result.get("profit"));
+            assertEquals(new BigDecimal("28.5714"),result.get("marginPct"));
             pricing.rule(new PricingController.Rule("试算",BigDecimal.valueOf(25),BigDecimal.TEN,BigDecimal.ZERO,"TENTH",rid),admin);
             assertThrows(IllegalArgumentException.class,()->pricing.quote("SKU",sku,input,admin));
             assertThrows(IllegalArgumentException.class,()->pricing.rule(new PricingController.Rule("错",BigDecimal.valueOf(90),BigDecimal.ZERO,BigDecimal.ZERO,"CENT",null),admin));
@@ -792,11 +852,14 @@ class WarehouseGoodsAcceptanceTest {
             long tid=desk.template(cat,template,admin).data();
             assertThrows(IllegalArgumentException.class,()->desk.template(cat,template,admin));
             assertEquals(template,desk.templates(cat,admin).data().get(0).get("data"));
+            var bound=plan52();
+            desk.bindPrice(tid,bound,admin);
+            assertEquals(bound.ruleId(),((SelectionController.Template)desk.templates(cat,admin).data().get(0).get("data")).ruleId());
             String url="https://detail.1688.com/offer/7777043.html";
             desk.add(new SelectionController.Batch(List.of(url)),admin);
             long id=db.queryForObject("SELECT id FROM selection_candidates WHERE source_url=?",Long.class,url);
             desk.save(id,new SelectionController.Draft(0,"贴纸","Stickers",cat,template.specification(),new BigDecimal("2.25"),"","SUBMIT",
-                    specs,List.of(1L),List.of(),pack),admin);
+                    specs,List.of(1L),List.of(),pack,plan52()),admin);
             desk.archive(tid,admin);
             assertTrue(desk.templates(cat,admin).data().isEmpty());
             var saved=desk.details(id,admin).data();
@@ -806,7 +869,7 @@ class WarehouseGoodsAcceptanceTest {
             var input=new PricingController.Quote(rid,null,1L,"2Rolls",new BigDecimal("0.1"),BigDecimal.valueOf(4),null,"",new BigDecimal("4.50"),false,new BigDecimal("1.6"),BigDecimal.valueOf(100));
             var result=pricing.quote("XP",id,input,admin).data();
             assertEquals(new BigDecimal("6.2"),result.get("suggested"));
-            assertEquals(new BigDecimal("-0.6000"),result.get("profit"));
+            assertEquals(new BigDecimal("1.6000"),result.get("profit"));
             assertTrue(items(pricing.context("XP",id,admin).data(),"history").isEmpty());
             db.update("UPDATE selection_candidates SET purchase_price=1.50 WHERE id=?",id);
             long daily=pricing.rule(new PricingController.Rule("七折",BigDecimal.ONE,BigDecimal.valueOf(80),BigDecimal.ZERO,"CENT",null),admin).data();
@@ -847,7 +910,7 @@ class WarehouseGoodsAcceptanceTest {
             long asset=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
             var specs=List.of(new SelectionController.Spec("1Roll",BigDecimal.ONE),new SelectionController.Spec("2Rolls",BigDecimal.valueOf(2)));
             var submit=new SelectionController.Draft(0,"贴纸","Stickers",cat,"500 贴",new BigDecimal("2.25"),"","SUBMIT",
-                specs,List.of(1L,2L),List.of(new SelectionController.Photo(asset,"REFERENCE")));
+                specs,List.of(1L,2L),List.of(new SelectionController.Photo(asset,"REFERENCE")),null,plan52());
             assertThrows(IllegalArgumentException.class,()->desk.save(id,new SelectionController.Draft(0,"","",cat,"",null,"","SAVE",
                 List.of(specs.get(0),new SelectionController.Spec("1ROLL",BigDecimal.ONE)),null,null),admin));
             assertThrows(IllegalArgumentException.class,()->desk.save(id,new SelectionController.Draft(0,"","",null,"",null,"","SUBMIT",null,null,null),admin));
