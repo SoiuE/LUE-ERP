@@ -61,6 +61,14 @@ public class MasterDataService {
         throw new IllegalStateException("编码生成失败，请重试");
     }
 
+    @SuppressWarnings("unchecked")
+    public Map<String,Object> visibleList(AuthUser user,String type,int page,int pageSize,String q,String status,String category){
+        var result=list(type,page,pageSize,q,status,category);
+        if(type.equals("skus")&&auth.hasPermission(user.id(),"master.compositions.view")&&auth.hasPermission(user.id(),"master.goods.view"))
+            SkuCompositionSummary.enrich(jdbc,(List<Map<String,Object>>)result.get("items"));
+        return result;
+    }
+
     public Map<String,Object> list(String type, int page, int pageSize, String q, String status, String category) {
         Spec s = getSpec(type);
         int safePage = Math.max(1, page), safeSize = Math.min(100, Math.max(1, pageSize));

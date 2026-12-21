@@ -20,7 +20,7 @@ public class MasterDataController {
             @RequestParam(required=false) String q, @RequestParam(required=false) String status,
             @RequestParam(required=false) String category, @AuthenticationPrincipal AuthUser user) {
         service.checkView(type, user);
-        return ApiResponse.ok(service.list(type, page, pageSize, q, status, category));
+        return ApiResponse.ok(service.visibleList(user,type, page, pageSize, q, status, category));
     }
 
     @GetMapping("/next-code") @PreAuthorize("isAuthenticated()")

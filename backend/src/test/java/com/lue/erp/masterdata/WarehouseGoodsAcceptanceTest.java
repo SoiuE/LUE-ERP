@@ -345,7 +345,11 @@ class WarehouseGoodsAcceptanceTest {
             assertEquals("BH",((Map<?,?>)bins36.get(0)).get("zoneCode"));
             assertThrows(IllegalArgumentException.class,()->exceptions.retire(
                 new com.lue.erp.warehouse.ExceptionController.Retirement(good,0,"START","dispatch active"),admin));
+            var scope51=new WarehouseGoodsController.GoodsOverview(List.of(good),1L);
+            var before51=(BigDecimal)items(controller.overview(scope51,admin).data(),"stock").get(0).get("qty");
             svc36.pick(dispatch,1,Map.of("taskId",task36,"locationId",box36,"quantity",4),1);
+            var after51=(BigDecimal)items(controller.overview(scope51,admin).data(),"stock").get(0).get("qty");
+            assertEquals(0,before51.subtract(after51).compareTo(BigDecimal.valueOf(4)));
             assertThrows(IllegalArgumentException.class,()->svc36.pick(dispatch,1,Map.of("taskId",task36,"locationId",box36,"quantity",3),1));
             assertTrue(proc.replenishment(1,good,admin).data().toString().contains("heldQty=4"));
             assertTrue(racks.stockSummary(1,good,null,admin).data().toString().contains("lockedQty=4"));
@@ -558,7 +562,7 @@ class WarehouseGoodsAcceptanceTest {
             """,cat);
         long id=db.queryForObject("SELECT id FROM selection_candidates WHERE source_key='rollback41'",Long.class);
         try{
-            db.update("INSERT INTO selection_specs VALUES (?,0,'1Roll',1)",id);
+            db.update("INSERT INTO selection_specs(candidate_id,position_no,suffix,units) VALUES (?,0,'1Roll',1)",id);
             db.update("INSERT INTO selection_shops VALUES (?,1),(?,2)",id,id);
             var bad=new SelectionReviewController.Review(0,"APPROVE","",1L,"卷","JIT",
                     List.of(new SalesSpecController.Shop(1,"A"),new SalesSpecController.Shop(2,"A")));
@@ -573,6 +577,20 @@ class WarehouseGoodsAcceptanceTest {
         }
     }
 
+    @Test void mobileDraftAndDuplicate(){
+        var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var desk=new SelectionController(db,context.getBean(AuthService.class));
+            var input=new SelectionController.MobileEntry("https://example.com/mobile51",
+                new SelectionController.Draft(0,"测试","",null,"",null,"","SAVE",List.of(),null,null));
+            assertTrue(desk.mobileOptions(admin).data().containsKey("categories"));
+            assertNotNull(desk.mobile(input,admin).data().get("code"));
+            assertThrows(IllegalArgumentException.class,()->desk.mobile(input,admin));
+            assertThrows(AccessDeniedException.class,()->desk.mobile(input,denied));
+        });
+    }
+
     @Test void selectionReviewCreatesOneSharedGoodsRecord(){
         var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
         tx.executeWithoutResult(status->{
@@ -585,7 +603,7 @@ class WarehouseGoodsAcceptanceTest {
                 new RackPlan(1,"RC","XPQ-A","XPQ",1,1,List.of(1),false,false),true,admin,request);
             db.update("INSERT INTO image_assets(source_type,object_key,created_by) VALUES('UPLOAD','test41',1)");
             long asset=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
-            var specs=List.of(new SelectionController.Spec("1Roll",BigDecimal.ONE),new SelectionController.Spec("2Rolls",BigDecimal.valueOf(2)));
+            var specs=List.of(new SelectionController.Spec("1Roll",BigDecimal.ONE,BigDecimal.TEN,null,null),new SelectionController.Spec("2Rolls",BigDecimal.valueOf(2),BigDecimal.valueOf(20),null,null));
             for(int n=1;n<=2;n++){
                 String url="https://detail.1688.com/offer/777777"+n+".html";
                 desk.add(new SelectionController.Batch(List.of(url)),admin);
@@ -660,6 +678,20 @@ class WarehouseGoodsAcceptanceTest {
                 }
                 assertThrows(IllegalArgumentException.class,()->review.review(id,input,admin,request));
                 assertEquals(2,items(desk.details(id,admin).data(),"reviews").size());
+                long reviewed=((Number)result.get("goodsId")).longValue();
+                var overview=controller.overview(new WarehouseGoodsController.GoodsOverview(List.of(reviewed),1L),admin).data();
+                var linked=items(overview,"children");
+                assertEquals(2,linked.size());
+                for(int k=0;k<2;k++){
+                    var child=linked.get(k);
+                    var detail=controller.productDetails(((Number)child.get("id")).longValue(),admin).data();
+                    assertEquals((k+1)*10,((Number)detail.get("length")).intValue());
+                    assertEquals(2,items(child,"shops").size());
+                    assertEquals(detail.get("compositionPrice"),child.get("compositionPrice"));
+                    assertNotNull(child.get("goodsCodes"));
+                    assertEquals(0,new BigDecimal("2.25").multiply(BigDecimal.valueOf(k+1))
+                        .compareTo((BigDecimal)child.get("compositionPrice")));
+                }
                 assertEquals(4,db.queryForObject("SELECT COUNT(*) FROM shop_sku_mappings WHERE platform_sku LIKE ?",Integer.class,"%-XPQ-000"+n+"-%"));
                 assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM image_asset_links WHERE object_type='WAREHOUSE_GOODS' AND object_id=? AND is_primary=TRUE",Integer.class,result.get("goodsId")));
                 assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_balances WHERE warehouse_goods_id=?",Integer.class,result.get("goodsId")));

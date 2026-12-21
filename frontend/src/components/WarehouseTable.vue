@@ -22,7 +22,8 @@
         </el-popover>
         <el-button size="small" @click="full = !full">{{ full ? '退出全屏' : '全屏' }}</el-button>
       </div>
-      <el-table :key="revision" :data="rows" v-loading="loading" :empty-text="empty"
+      <el-table :row-key="expandedIds?'id':undefined" :expand-row-keys="expandedIds"
+        @expand-change="onExpand" :key="revision" :data="rows" v-loading="loading" :empty-text="empty"
         :max-height="height" @header-dragend="resizeColumn">
         <slot :shown="shown" :width="columnWidth" :pin="pin"/>
       </el-table>
@@ -38,11 +39,12 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+function onExpand(_row:unknown,rows:{id:number}[]){if(Array.isArray(rows))emit('expanded',rows.map(x=>x.id))}
 const props = defineProps<{
   name:string; userId?:number; columns:string[]; identity:string
-  data:object[]; loading:boolean; empty:string; total?:number; page?:number
+  expandedIds?:number[]; data:object[]; loading:boolean; empty:string; total?:number; page?:number
 }>()
-const emit = defineEmits<{ paginate:[page:number, size:number] }>()
+const emit = defineEmits<{ expanded:[ids:number[]]; paginate:[page:number, size:number] }>()
 const modes = {
   紧凑:{ image:34, padding:3 }, 标准:{ image:56, padding:8 },
   舒适:{ image:64, padding:12 }, 大图:{ image:92, padding:8 }

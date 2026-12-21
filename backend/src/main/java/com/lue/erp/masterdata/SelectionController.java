@@ -104,7 +104,37 @@ public class SelectionController {
     }
     private String code(String key){return db.queryForObject("SELECT "+XP+" FROM selection_candidates c WHERE source_key=? FOR UPDATE",String.class,key);}
 
-    public record Spec(String suffix,BigDecimal units){}
+    public record Spec(String suffix,BigDecimal units,BigDecimal lengthCm,BigDecimal widthCm,BigDecimal heightCm){
+        public Spec(String suffix,BigDecimal units){this(suffix,units,null,null,null);}
+    }
+    public record MobileEntry(String url,Draft draft){}
+    @PostMapping("/mobile") @Transactional
+    public ApiResponse<Map<String,Object>> mobile(@RequestBody MobileEntry input,@AuthenticationPrincipal AuthUser user){
+        edit(user);
+        auth.requirePermission(user.id(),"menu.mobile");
+        String url=Objects.toString(input.url(),"").trim(), source=key(url);
+        if(source==null||input.draft()==null||input.draft().revision()!=0||!Set.of("SAVE","SUBMIT").contains(Objects.toString(input.draft().action(),"")))
+            throw new IllegalArgumentException("请核对采购链接及资料");
+        try{
+            db.update("INSERT INTO selection_candidates(source_url,source_key,owner_id,updated_by) VALUES(?,?,?,?)",url,source,user.id(),user.id());
+        }catch(org.springframework.dao.DuplicateKeyException e){
+            throw new IllegalArgumentException("链接已存在于 "+code(source)+"，请在选品中心查看，原资料未修改");
+        }
+        long id=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+        save(id,input.draft(),user);
+        return ApiResponse.ok(Map.of("code",code(source),"id",id));
+    }
+    @GetMapping("/mobile-options")
+    public ApiResponse<Map<String,Object>> mobileOptions(@AuthenticationPrincipal AuthUser user){
+        edit(user);
+        auth.requirePermission(user.id(),"menu.mobile");
+        var result=new HashMap<String,Object>();
+        result.put("categories",db.queryForList("SELECT id,code,name FROM goods_categories WHERE enabled=TRUE ORDER BY code"));
+        if(auth.hasPermission(user.id(),"master.shops.view"))
+            result.put("options",db.queryForList("SELECT s.id,s.shop_name name,p.prefix,1 enabled FROM shops s LEFT JOIN shop_sku_prefixes p ON p.shop_id=s.id WHERE s.status='ACTIVE' AND s.is_deleted=FALSE ORDER BY s.shop_name,s.id"));
+        if(auth.hasPermission(user.id(),"menu.images"))result.put("photos",List.of());
+        return ApiResponse.ok(result);
+    }
     @PostMapping("/{id}/delete-draft") @Transactional
     public ApiResponse<Long> deleteDraft(@PathVariable long id,@RequestParam long revision,@AuthenticationPrincipal AuthUser user){
         edit(user);
@@ -209,7 +239,7 @@ public class SelectionController {
         if(auth.hasPermission(user.id(),"selection.approve")&&auth.hasPermission(user.id(),"warehouse.locations.view"))
             result.put("warehouses",db.queryForList("SELECT id,warehouse_name name FROM warehouses WHERE status='ACTIVE' ORDER BY is_default DESC,id"));
         result.put("specs",db.queryForList("""
-            SELECT s.suffix,s.units,ROUND(s.units*c.purchase_price,4) cost
+            SELECT s.suffix,s.units,s.length_cm lengthCm,s.width_cm widthCm,s.height_cm heightCm,ROUND(s.units*c.purchase_price,4) cost
             FROM selection_specs s JOIN selection_candidates c ON c.id=s.candidate_id
             WHERE s.candidate_id=? ORDER BY s.position_no
             """,id));
@@ -241,6 +271,9 @@ public class SelectionController {
             if(spec==null||!clean(spec.suffix(),32).matches("[A-Za-z0-9]{1,32}")||spec.units()==null||
                spec.units().signum()<=0||spec.units().scale()>4||spec.units().compareTo(BigDecimal.TEN.pow(14))>=0)
                 throw new IllegalArgumentException("规格后缀限英文字母和数字，消耗数量须为正数且最多四位小数");
+            for(var size:Arrays.asList(spec.lengthCm(),spec.widthCm(),spec.heightCm()))
+                if(size!=null&&(size.signum()<=0||size.scale()>3||size.compareTo(BigDecimal.valueOf(1000000))>0))
+                    throw new IllegalArgumentException("销售规格尺寸须为正数，最多三位小数，不超过 1000000 cm");
             if(!suffixes.add(spec.suffix().trim().toUpperCase(Locale.ROOT)))throw new IllegalArgumentException("候选规格后缀重复");
         }
     }
@@ -268,7 +301,8 @@ public class SelectionController {
             throw new IllegalArgumentException("请使用具有图片库权限的账号核对素材后提审");
         db.update("DELETE FROM selection_specs WHERE candidate_id=?",id);
         int pos=0;
-        for(Spec spec:d.specs())db.update("INSERT INTO selection_specs(candidate_id,position_no,suffix,units) VALUES(?,?,?,?)",id,pos++,spec.suffix().trim(),spec.units());
+        for(Spec spec:d.specs())db.update("INSERT INTO selection_specs(candidate_id,position_no,suffix,units,length_cm,width_cm,height_cm) VALUES(?,?,?,?,?,?,?)",
+                id,pos++,spec.suffix().trim(),spec.units(),spec.lengthCm(),spec.widthCm(),spec.heightCm());
         if(d.shops()!=null){
             db.update("DELETE FROM selection_shops WHERE candidate_id=?",id);
             for(Long shop:d.shops())db.update("INSERT INTO selection_shops(candidate_id,shop_id) VALUES(?,?)",id,shop);

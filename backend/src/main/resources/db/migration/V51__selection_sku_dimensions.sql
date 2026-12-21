@@ -1,0 +1,4 @@
+ALTER TABLE selection_specs
+ ADD COLUMN length_cm DECIMAL(10,3) NULL,
+ ADD COLUMN width_cm DECIMAL(10,3) NULL,
+ ADD COLUMN height_cm DECIMAL(10,3) NULL;

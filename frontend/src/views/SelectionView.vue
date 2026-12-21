@@ -1,10 +1,12 @@
 <template>
-  <section class="master-page">
+  <section :class="mobileEntry?'phone-selection':'master-page'">
+    <template v-if="!mobileEntry">
     <PricingDialog ref="pricing" :manage="user?.permissions.includes('pricing.rules')"/>
     <div class="management-head">
       <div><div class="eyebrow">PRODUCT DATA <span>/</span> SELECTION</div>
         <h1>选品中心</h1><p>从采购链接建立候选记录。提交待审只保留 XP 编号，不生成货品、SKU 或库存。</p>
       </div>
+      <el-button v-if="edit&&user?.permissions.includes('menu.mobile')" @click="showQr">手机选品</el-button>
       <el-button v-if="edit" type="primary" @click="importing=true;results=[];links=''">＋ 录入链接</el-button>
     </div>
     <div class="master-toolbar">
@@ -18,7 +20,17 @@
       <el-input v-model="q" clearable maxlength="300" style="max-width:400px" placeholder="XP 编号、货品编码、商品 ID、标题、品类或负责人" @clear="search" @keyup.enter="search"/>
       <el-button @click="search">查询</el-button>
     </div>
-    <div class="workspace" :class="{split:drawer}">
+    <el-dialog v-model="qrOpen" @opened="drawQr" title="手机选品" width="min(400px,94vw)">
+      <p>扫码或在手机浏览器打开下方链接，登录后填写。</p>
+      <canvas ref="qr" style="display:block;margin:auto"></canvas>
+      <a :href="mobileUrl" target="_blank" rel="noopener" style="overflow-wrap:anywhere">{{mobileUrl}}</a>
+    </el-dialog>
+    </template>
+    <div v-else-if="!drawer"><p>{{mobileResult||'正在读取选品资料…'}}</p>
+      <van-button v-if="mobileResult" block type="primary" @click="startMobile">打开新表单</van-button>
+    </div>
+    <div class="workspace" :class="{split:drawer&&!mobileEntry}">
+    <template v-if="!mobileEntry">
     <div style="min-width:0">
     <el-table scrollbar-always-on @sort-change="changeSort" :data="rows" v-loading="loading" empty-text="暂无符合条件的选品" stripe max-height="calc(100vh - 310px)">
       <el-table-column label="选品编号" prop="code" sortable="custom" width="152" fixed><template #default="{row}">
@@ -68,9 +80,11 @@
         <el-button type="primary" :loading="busy" :disabled="!links.trim()" @click="add">查重并录入</el-button></template>
     </el-dialog>
     </div>
+    </template>
     <aside v-if="drawer" class="editor">
       <h3>{{draft.code}} · 选品资料</h3>
-      <a v-if="draft.url" :href="draft.url" target="_blank" rel="noopener noreferrer">打开采购来源 · {{source(draft)}} ↗</a>
+      <el-form v-if="mobileEntry" label-position="top"><el-form-item required label="采购链接"><el-input type="textarea" v-model.trim="draft.url" :disabled="busy" maxlength="2048" placeholder="粘贴商品链接"/></el-form-item></el-form>
+      <a v-else-if="draft.url" :href="draft.url" target="_blank" rel="noopener noreferrer">打开采购来源 · {{source(draft)}} ↗</a>
       <p v-if="draft.status==='READY'&&(!draft.specs?.length||draft.shops?.length===0)" class="hint">待审资料缺少规格或店铺，请先撤回补齐。</p>
       <el-alert v-if="Number(draft.sourceOnly)" type="success" :closable="false" :title="draft.goodsCode+' · 已追加采购来源，目标店铺和规格仅作选品记录'"/>
       <el-alert v-else-if="draft.goodsCode" type="success" :closable="false"
@@ -119,11 +133,12 @@
             <el-form-item label="内含单位"><el-input v-model.trim="draft.packing.pieceUnit" placeholder="贴" maxlength="16"/></el-form-item>
           </div>
           <div class="measurements">
-            <el-form-item v-for="field in measures" :key="field.key" :label="field.label">
+            <el-form-item v-for="field in measures.slice(3)" :key="field.key" :label="field.label">
               <el-input-number style="width:100%" v-model="draft.packing[field.key]" :min="0.001" :max="1000000" :precision="3" :controls="false" placeholder="选填"/>
             </el-form-item>
           </div>
-          <p class="hint">尺寸与重量按一个采购单位填写。内含数量用于换算展示，不改变库存单位。</p>
+          <p v-if="draft.packing.lengthCm||draft.packing.widthCm||draft.packing.heightCm" class="hint">历史采购单位尺寸（cm）为 {{draft.packing.lengthCm??'—'}} × {{draft.packing.widthCm??'—'}} × {{draft.packing.heightCm??'—'}}，仅供核对，不自动套用到销售规格。</p>
+          <p class="hint">重量按一个采购单位填写，尺寸按下方销售规格填写。内含数量用于换算展示，不改变库存单位。</p>
         </template>
         <el-divider content-position="left">销售规格与采购成本</el-divider>
         <div class="variants" v-for="(spec,i) in draft.specs" :key="i">
@@ -133,6 +148,11 @@
             <div v-if="spec.units && draft.packing?.pieces && draft.packing.pieceUnit" class="hint">共 {{multiply(spec.units,draft.packing.pieces)}} {{draft.packing.pieceUnit}}</div>
             <div v-if="spec.units && draft.packing?.weightG" class="hint">约 {{multiply(spec.units,draft.packing.weightG)}} g</div></div></el-form-item>
           <el-button link type="danger" @click="draft.specs.splice(i,1)">移除</el-button>
+          <div class="dimensions">
+            <el-form-item v-for="field in measures.slice(0,3)" :key="field.key" :label="field.label">
+              <el-input-number style="width:100%" v-model="spec[field.key]" :min="0.001" :max="1000000" :precision="3" :controls="false" placeholder="选填"/>
+            </el-form-item>
+          </div>
         </div>
         <el-button v-if="writable" :disabled="draft.specs?.length>=100" @click="addSpec()">＋ 添加销售规格</el-button>
         <p class="hint">采购成本按采购单价 × 消耗量计算，不含运费和平台费用。后缀限英文字母及数字。</p>
@@ -145,7 +165,7 @@
         <p v-else>需要店铺查看权限才能设置目标店铺和提审。</p>
         <el-form-item label="备注"><el-input v-model="draft.notes" type="textarea" :rows="4" maxlength="1000" show-word-limit/></el-form-item>
       </el-form>
-      <el-button v-if="user?.permissions.includes('pricing.quote')" type="primary" plain :disabled="busy" @click="pricing?.open({type:'XP',id:draft.id,label:draft.code})">按已保存规格定价与核价</el-button>
+      <el-button v-if="!mobileEntry&&user?.permissions.includes('pricing.quote')" type="primary" plain :disabled="busy" @click="pricing?.open({type:'XP',id:draft.id,label:draft.code})">按已保存规格定价与核价</el-button>
       <el-divider content-position="left">选品素材</el-divider>
       <template v-if="draft.photos">
         <p class="hint">共 {{draft.photos.length}} / 20 张。上传后图片立即进入图片库，保存草稿或提交后才关联选品。移除关联保留原图。</p>
@@ -209,7 +229,7 @@
         <p v-if="!linkExisting" class="hint">将新建 1 个货品、{{draft.specs.length}} 个内部 SKU、{{draft.specs.length*review.shops.length}} 条店铺映射。首张采购参考图作为货品和 SKU 主图，无参考图时使用首张成图。无空闲同名日常主位时转待分配。不会入库或发布。</p>
       </template>
       <div class="edit-actions">
-        <el-button :disabled="busy" @click="closeEditor">关闭</el-button>
+        <el-button :disabled="busy" v-if="!mobileEntry" @click="closeEditor">关闭</el-button>
         <template v-if="edit && draft.status==='DRAFT'">
           <el-button :disabled="busy" @click="save('SAVE')">保存草稿</el-button>
           <el-button type="primary" :disabled="!draft.options" :loading="busy" @click="save('SUBMIT')">保存并提交待审</el-button>
@@ -239,12 +259,12 @@
 </template>
 <script setup lang="ts">
 import PricingDialog from '../components/PricingDialog.vue'
-import {computed,onMounted,ref} from 'vue'
+import {computed,onMounted,ref,nextTick} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import ImageAssetPicture from '../components/ImageAssetPicture.vue'
 import {api,type AuthUser} from '../api'
 const pricing=ref<InstanceType<typeof PricingDialog>>()
-const props=defineProps<{user?:AuthUser}>()
+const props=defineProps<{user?:AuthUser;mobileEntry?:boolean}>()
 const edit=computed(()=>props.user?.permissions.includes('selection.edit'))
 const canReview=computed(()=>props.user?.permissions.includes('selection.approve'))
 import SalesSpecs from '../components/SalesSpecs.vue'
@@ -310,7 +330,33 @@ async function load(n=1){
   finally{if(seq===request)loading.value=false}
 }
 function search(){void load(1)}
-onMounted(search)
+function specPayload({suffix,units,lengthCm,widthCm,heightCm}:any){return {suffix,units,lengthCm,widthCm,heightCm}}
+const mobileUrl=location.origin+'/mobile/selection',qrOpen=ref(false),qr=ref<HTMLCanvasElement>()
+const mobileResult=ref('')
+async function showQr(){
+  qrOpen.value=true
+}
+async function drawQr(){
+  await nextTick()
+  const {QRCodeWriter,BarcodeFormat}=await import('@zxing/library')
+  const matrix=new QRCodeWriter().encode(mobileUrl,BarcodeFormat.QR_CODE,240,240,new Map())
+  if(!qr.value)return
+  qr.value.width=qr.value.height=240
+  const ctx=qr.value.getContext('2d')!
+  ctx.fillStyle='white';ctx.fillRect(0,0,240,240);ctx.fillStyle='black'
+  for(let y=0;y<240;y++)for(let x=0;x<240;x++)if(matrix.get(x,y))ctx.fillRect(x,y,1,1)
+}
+async function startMobile(){
+  mobileResult.value=''
+  try{
+    const data=await api<any>('/api/selection/mobile-options')
+    categories.value=data.categories
+    draft.value={...data,code:'手机录入',url:'',status:'DRAFT',revision:0,packing:{},specs:[],shops:data.options?[]:undefined}
+    templateId.value=undefined;templates.value=[]
+    drawer.value=true
+  }catch(e){mobileResult.value=(e as Error).message}
+}
+onMounted(()=>{if(props.mobileEntry)void startMobile();else search()})
 function locate(code:string){importing.value=false;q.value=code;status.value='';search()}
 const kinds=[{key:'REFERENCE',label:'采购参考图'},{key:'FINAL',label:'处理后成图'}]
 const preview=ref<any>()
@@ -371,7 +417,7 @@ async function templateAction(action:'apply'|'create'|'archive'){
     const d=draft.value
     if(action==='create'){
       const {value}=await ElMessageBox.prompt('保存采购规格、包装参数和销售规格。价格、图片、标题及店铺不保存。','保存品类模板',{inputPattern:/^.{1,60}$/,inputErrorMessage:'名称为 1 至 60 字'})
-      const body=JSON.stringify({name:value,specification:d.specification,packing:d.packing,specs:d.specs.map(({suffix,units}:any)=>({suffix,units}))})
+      const body=JSON.stringify({name:value,specification:d.specification,packing:d.packing,specs:d.specs.map(specPayload)})
       const id=await api<number>('/api/selection/templates?categoryId='+d.categoryId,{method:'POST',body})
       await loadTemplates()
       templateId.value=id
@@ -462,10 +508,16 @@ async function save(action:string){
   busy.value=true
   try{
     const {id,revision,title,englishTitle,categoryId,specification,price,notes}=draft.value
-    const specs=draft.value.specs.map((s:any)=>({suffix:s.suffix,units:s.units}))
+    const specs=draft.value.specs.map(specPayload)
     const shops=draft.value.shops
     const photos=draft.value.photos?.map((x:any)=>({id:x.id,purpose:x.purpose}))
     const body=JSON.stringify({revision,title,englishTitle,categoryId,specification,price,notes,action,specs,shops,photos,packing:draft.value.packing})
+    if(props.mobileEntry){
+      const result=await api<any>('/api/selection/mobile',{method:'POST',body:JSON.stringify({url:draft.value.url,draft:JSON.parse(body)})})
+      mobileResult.value=result.code+(action==='SUBMIT'?' 已提交待审':' 草稿已保存')+'，可在电脑选品中心查阅。'
+      drawer.value=false
+      return
+    }
     await api('/api/selection/'+id,{method:'POST',body})
     drawer.value=false
     ElMessage.success(action==='SUBMIT'?'已提交待审':action==='SAVE'?'草稿已保存':'已撤回')
@@ -474,6 +526,13 @@ async function save(action:string){
 }
 </script>
 <style scoped>
+.dimensions{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;border-bottom:1px solid #dae3ee}
+.phone-selection .editor{max-height:none;overflow:visible;padding:12px;border:0;border-radius:12px}
+.phone-selection .variants{grid-template-columns:repeat(2,minmax(0,1fr))}
+.phone-selection .edit-actions{bottom:56px;justify-content:center}
+.phone-selection .template-bar{padding:8px}
+.phone-selection .photo-grid{grid-template-columns:minmax(0,1fr)}
+.phone-selection .review-grid{grid-template-columns:1fr}
 .workspace.split{display:grid;grid-template-columns:minmax(280px,1fr) minmax(0,1.45fr);gap:16px}
 .editor{padding:0 16px;background:white;border-left:1px solid #dce4ef;max-height:calc(100vh - 215px);overflow:auto}
 .edit-actions{position:sticky;bottom:0;background:white;z-index:5;padding:12px 0;border-top:1px solid #ddd;display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}

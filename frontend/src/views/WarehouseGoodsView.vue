@@ -9,14 +9,39 @@
       <el-button type="primary" :disabled="!chosen.size||collecting" @click="labels">打印条码（{{chosen.size}}）</el-button>
       <el-button link @click="chosen.clear()">清空选择</el-button>
     </div>
-    <WarehouseTable name="items" :user-id="props.user?.id" :data="items" :loading="loading" empty="暂无仓库货品"
+    <div class="master-toolbar" v-if="canSeeStock||canSeeChildren">
+      <el-select v-if="canSeeStock" v-model="stockWarehouse" :disabled="loading" @change="load" style="width:210px" placeholder="选择仓库">
+        <el-option v-for="wh in warehouses" :key="wh.id" :value="wh.id" :label="wh.name"/>
+      </el-select>
+      <el-button v-if="canSeeChildren" :disabled="!items.length||loading" @click="expanded=expanded.length===items.length?[]:items.map(x=>x.id)">{{expanded.length&&expanded.length===items.length?'收起本页':'展开本页全部 SKU'}}</el-button>
+      <small v-if="canSeeStock">可用数量为日常区和备货区良品扣除未交接拣货占用</small>
+    </div>
+    <WarehouseTable :expanded-ids="canSeeChildren?expanded:undefined" @expanded="expanded=$event" name="items" :user-id="props.user?.id" :data="items" :loading="loading" empty="暂无仓库货品"
       identity="货品编码" :columns="['主图', '货品编码', '品类', '货品名称', '规格', '单位', '默认供应商', '参考采购价（人民币）', '状态', ...(canViewLocations ? ['库位'] : []), ...(canViewImages ? ['图片'] : []), ...(canManage ? ['操作'] : [])]" :total="total" :page="page" @paginate="paginate"
       v-slot="{ shown, width, pin }">
+      <el-table-column v-if="canSeeChildren" type="expand">
+        <template #default="{row}">
+          <div style="padding:10px 32px;background:#f5f8fc">
+            <el-table :data="childrenByGoods.get(row.id)||[]" empty-text="暂无生效的内部 SKU 组成" size="small">
+              <el-table-column prop="internalSku" label="内部 SKU" min-width="170"/>
+              <el-table-column prop="specification" label="销售规格" min-width="115"/>
+              <el-table-column label="组成采购价（元）" min-width="170"><template #default="{row:sku}">{{sku.compositionPrice??'—'}} {{sku.priceBasis}}</template></el-table-column>
+              <el-table-column v-if="user?.permissions.includes('master.mappings.view')" label="店铺 / 平台 SKU" min-width="240">
+                <template #default="{row:sku}"><div v-for="shop in sku.shops" :key="shop.shopName+shop.platformSku">{{shop.shopName}} · {{shop.platformSku}}</div><span v-if="!sku.shops?.length">—</span></template>
+              </el-table-column>
+            </el-table>
+          </div>
+        </template>
+      </el-table-column>
+      <el-table-column v-if="canSeeStock" label="可用数量" width="115">
+        <template #default="{row}">{{stockWarehouse&&!loading?(stock.get(row.id)??0):'—'}}</template>
+      </el-table-column>
       <el-table-column v-if="canManage" label="标签" width="105">
         <template #default="{row}"><el-checkbox :model-value="chosen.has(row.id)" @change="toggle(row)">{{row.printedAt?'已打印':'未打印'}}</el-checkbox></template>
       </el-table-column>
       <el-table-column v-if="shown('主图')" label="主图" :width="width('主图', 80)"><template #default="s"><ProductReferenceImage :reference="goodsImages.get(s.row.id)" :label="s.row.goodsCode" /></template></el-table-column>
-      <el-table-column v-if="shown('货品编码')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品编码" :min-width="width('货品编码', 140)"><template #default="{row}"><el-button link type="primary" @click="inspectGoods(row)">{{ row.goodsCode }}</el-button></template></el-table-column>
+      <el-table-column v-if="shown('货品编码')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品编码" :min-width="width('货品编码', 140)"><template #default="{row}"><el-button link type="primary" @click="canSeeChildren?toggleChildren(row.id):inspectGoods(row)">{{ row.goodsCode }}</el-button>
+      <el-button v-if="canSeeChildren" link @click="inspectGoods(row)">详情</el-button></template></el-table-column>
       <el-table-column v-if="shown('品类')" label="品类" :min-width="width('品类',110)"><template #default="{row}">{{row.categoryName||'未归类'}}</template></el-table-column>
       <el-table-column v-if="shown('货品名称')" prop="goodsName" label="货品名称" :min-width="width('货品名称', 180)"/>
       <el-table-column v-if="shown('规格')" prop="specification" label="规格" :min-width="width('规格', 140)"/>
@@ -138,7 +163,23 @@ function paginate(next:number,size:number){
   if(started) void load()
 }
 let started=false
-async function load(){const request=++requestId;loading.value=true;try{const p=new URLSearchParams({page:String(page.value),pageSize:String(pageSize.value)});if(q.value.trim())p.set('q',q.value.trim());if(status.value)p.set('status',status.value);const r=await api<{items:Item[];total:number}>(`/api/warehouse-goods?${p}`);if(request!==requestId)return;items.value=r.items;total.value=r.total;void goodsImages.load(r.items.map(item=>item.id))}catch(e){if(request===requestId)ElMessage.error(e instanceof Error?e.message:'读取货品失败')}finally{if(request===requestId)loading.value=false}}
+const canSeeStock=computed(()=>props.user?.permissions.includes('warehouse.location_stock.view'))
+const canSeeChildren=computed(()=>['master.skus.view','master.compositions.view'].every(x=>props.user?.permissions.includes(x)))
+const expanded=ref<number[]>([]),warehouses=ref<{id:number;name:string}[]>([]),stockWarehouse=ref<number>()
+const childrenByGoods=ref(new Map<number,any[]>()),stock=ref(new Map<number,number>())
+function toggleChildren(id:number){expanded.value=expanded.value.includes(id)?expanded.value.filter(x=>x!==id):[...expanded.value,id]}
+async function load(){const request=++requestId;loading.value=true;try{const p=new URLSearchParams({page:String(page.value),pageSize:String(pageSize.value)});if(q.value.trim())p.set('q',q.value.trim());if(status.value)p.set('status',status.value);const r=await api<{items:Item[];total:number}>(`/api/warehouse-goods?${p}`);if(request!==requestId)return;const info=r.items.length&&(canSeeStock.value||canSeeChildren.value)?await api<any>('/api/warehouse-goods/overview',{method:'POST',body:JSON.stringify({ids:r.items.map(x=>x.id),warehouseId:stockWarehouse.value})}):{}
+  if(request!==requestId)return
+  if(info.warehouses){warehouses.value=info.warehouses;stockWarehouse.value=info.warehouseId}
+  stock.value=new Map((info.stock||[]).map((x:any)=>[x.goodsId,x.qty]))
+  const grouped=new Map<number,any[]>()
+  for(const child of info.children||[]){
+    if(!grouped.has(child.goodsId))grouped.set(child.goodsId,[])
+    grouped.get(child.goodsId)!.push(child)
+  }
+  childrenByGoods.value=grouped
+  expanded.value=[]
+  items.value=r.items;total.value=r.total;void goodsImages.load(r.items.map(item=>item.id))}catch(e){if(request===requestId){items.value=[];total.value=0;stockWarehouse.value=undefined}if(request===requestId)ElMessage.error(e instanceof Error?e.message:'读取货品失败')}finally{if(request===requestId)loading.value=false}}
 async function loadSuppliers(){try{suppliers.value=(await api<{suppliers:typeof suppliers.value}>('/api/warehouse-goods/lookups')).suppliers}catch(e){ElMessage.error(e instanceof Error?e.message:'供应商列表读取失败')}}
 function search(){page.value=1;load()}
 function openCreate(){

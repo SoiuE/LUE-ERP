@@ -106,10 +106,42 @@ public class WarehouseGoodsController {
                 "goodsCost",goodsCost,"packageCost",packageCost,"total",goodsCost.add(packageCost),"complete",complete));
     }
 
+    public record GoodsOverview(List<Long> ids,Long warehouseId){}
+    @PostMapping("/api/warehouse-goods/overview") @Transactional(readOnly=true)
+    public ApiResponse<Map<String,Object>> overview(@RequestBody GoodsOverview input,@AuthenticationPrincipal AuthUser user){
+        viewGoods(user);
+        var ids=input.ids();
+        if(ids==null||ids.isEmpty()||ids.size()>100||ids.stream().anyMatch(Objects::isNull))
+            throw new IllegalArgumentException("请选择本页货品");
+        var result=new HashMap<String,Object>();
+        if(auth.hasPermission(user.id(),"warehouse.location_stock.view")){
+            var warehouses=db.queryForList("SELECT id,warehouse_name name FROM warehouses WHERE status='ACTIVE' ORDER BY is_default DESC,id");
+            result.put("warehouses",warehouses);
+            if(!warehouses.isEmpty()){
+                long wh=input.warehouseId()==null?((Number)warehouses.get(0).get("id")).longValue():input.warehouseId();
+                if(warehouses.stream().noneMatch(x->((Number)x.get("id")).longValue()==wh))throw new IllegalArgumentException("请选择启用仓库");
+                result.put("warehouseId",wh);
+                var params=new ArrayList<Object>();params.add(wh);params.addAll(ids);
+                result.put("stock",db.queryForList("""
+                    SELECT b.warehouse_goods_id goodsId,SUM(b.available_qty-COALESCE(op.held,0)) qty
+                    FROM warehouse_goods_location_balances b
+                    JOIN warehouse_location_policy l ON l.id=b.location_id AND l.bin_use='GOODS' AND l.status='ACTIVE' AND l.zone_code IN ('RC','BH')
+                    LEFT JOIN open_goods_picks op ON op.warehouse_id=b.warehouse_id AND op.warehouse_goods_id=b.warehouse_goods_id AND op.location_id=b.location_id
+                    WHERE b.warehouse_id=? AND b.warehouse_goods_id IN (
+                    """+SkuCompositionSummary.marks(ids.size())+") GROUP BY b.warehouse_goods_id",params.toArray()));
+            }
+        }
+        if(auth.hasPermission(user.id(),"master.skus.view")&&auth.hasPermission(user.id(),"master.compositions.view"))
+            result.put("children",SkuCompositionSummary.children(db,ids,auth.hasPermission(user.id(),"master.mappings.view")));
+        return ApiResponse.ok(result);
+    }
+
     @GetMapping("/api/skus/{skuId}/product-details")
     public ApiResponse<Map<String,Object>> productDetails(@PathVariable long skuId,@AuthenticationPrincipal AuthUser u) {
         auth.requirePermission(u.id(),"master.skus.view"); requireSku(skuId);
-        Map<String,Object> result=db.queryForMap("SELECT id,internal_sku internalSku,product_name productName,spu,specification,barcode,status,note FROM skus WHERE id=? AND is_deleted=FALSE",skuId);
+        Map<String,Object> result=db.queryForMap("SELECT id,internal_sku internalSku,product_name productName,length,width,height,specification,barcode,status,note FROM skus WHERE id=? AND is_deleted=FALSE",skuId);
+        if(auth.hasPermission(u.id(),"master.compositions.view")&&auth.hasPermission(u.id(),"master.goods.view"))
+            SkuCompositionSummary.enrich(db,List.of(result));
         if(auth.hasPermission(u.id(),"master.mappings.view"))result.put("mappings",db.queryForList("SELECT m.id,m.sku_id skuId,m.shop_id shopId,s.shop_name shopName,s.shop_identifier shopIdentifier,m.platform_sku platformSku,m.platform_product_id platformProductId,m.platform_product_name platformProductName,m.default_order_mode defaultOrderMode,m.status FROM shop_sku_mappings m JOIN shops s ON s.id=m.shop_id WHERE m.sku_id=? AND m.is_deleted=FALSE ORDER BY m.id DESC",skuId));
         return ApiResponse.ok(result);
     }

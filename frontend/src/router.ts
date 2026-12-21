@@ -54,6 +54,7 @@ const router = createRouter({
     ] },
     { path: '/mobile', component: MobileLayout, meta: { permissions: ['menu.mobile'] }, children: [
       { path: '', component: MobileHomeView, meta: { title: '仓库工作台', permissions: ['menu.mobile'] } },
+      { path: 'selection', component: () => import('./views/mobile/MobileSelection.vue'), meta: { title:'手机选品', permissions:['menu.mobile','selection.view','selection.edit'] } },
       { path: 'new-purchase', component: () => import('./views/mobile/MobileNewPurchase.vue'), meta: { title:'新建货品采购单', permissions:['menu.mobile','warehouse.goods.purchase'] } },
       { path: 'goods-tasks', component: MobileGoodsTasksView, meta: { title: '收货与库位任务', permissions: ['menu.mobile'] } },
       { path: 'packages', component: MobilePackageView, meta: { title: '包材出入库', permissions: ['menu.mobile'] } },

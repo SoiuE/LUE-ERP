@@ -130,7 +130,7 @@ public class SelectionReviewController {
         String unit=Objects.toString(row.get("packUnit"),"");
         if(!unit.isBlank()&&!unit.equals(input.unit().trim()))throw new IllegalArgumentException("采购单位与提审资料不一致");
         var shops=db.queryForList("SELECT shop_id FROM selection_shops WHERE candidate_id=? ORDER BY shop_id",Long.class,id);
-        var specs=db.queryForList("SELECT suffix,units FROM selection_specs WHERE candidate_id=? ORDER BY position_no",id);
+        var specs=db.queryForList("SELECT suffix,units,length_cm,width_cm,height_cm FROM selection_specs WHERE candidate_id=? ORDER BY position_no",id);
         if(specs.isEmpty()||shops.isEmpty()||input.shops()==null||input.shops().stream().anyMatch(Objects::isNull)
                 ||!shops.equals(input.shops().stream().map(SalesSpecController.Shop::id).sorted().toList()))
             throw new IllegalArgumentException("请核对提审的目标店铺和销售规格，缺失时请退回补齐");
@@ -144,6 +144,8 @@ public class SelectionReviewController {
             var generated=sales.generate(good,new SalesSpecController.Input((String)spec.get("suffix"),(BigDecimal)spec.get("units"),
                     input.shops(),input.mode()),user,request).data();
             skuIds.add(generated.get("skuId"));
+            db.update("UPDATE skus SET length=?,width=?,height=? WHERE id=?",spec.get("length_cm"),
+                    spec.get("width_cm"),spec.get("height_cm"),generated.get("skuId"));
         }
         boolean main=false;
         Set<Object> linked=new HashSet<>();
