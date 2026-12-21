@@ -127,10 +127,13 @@ public class GoodsProcurementController {
 
     private static final String SOURCES="""
         SELECT c.id,c.source_url url,c.title,c.specification,c.purchase_price quote,g.unit,
+               ss.supplier_id supplierId,s.supplier_name supplierName,COALESCE(ss.revision,0) bindingRevision,
+               IF(ss.supplier_id IS NULL OR (s.status='ACTIVE' AND s.is_deleted=FALSE),1,0) supplierEnabled,
                CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.pieces')),'null') AS UNSIGNED) pieces,
                JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.pieceUnit')) pieceUnit,
                NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.unit')),'') recordedUnit
         FROM selection_candidates c JOIN warehouse_goods g ON g.id=c.goods_id
+        LEFT JOIN source_suppliers ss ON ss.candidate_id=c.id LEFT JOIN suppliers s ON s.id=ss.supplier_id
         WHERE c.goods_id=? AND c.status='APPROVED' AND g.status='ACTIVE' AND g.is_deleted=FALSE
           AND c.purchase_price>0 AND NOT EXISTS(SELECT 1 FROM goods_retirements r WHERE r.live_goods=g.id)
           AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.unit')),''),g.unit)=g.unit
@@ -157,12 +160,45 @@ public class GoodsProcurementController {
         return ApiResponse.ok(Map.of("sources",sources,"history",history));
     }
 
-    private void saveSource(long item,long goods,Map<String,Object> line,AuthUser user){
+    public record Binding(Long revision,Long supplierId) {}
+
+    @PostMapping("/goods/{goods}/sources/{candidate}/supplier") @Transactional
+    public ApiResponse<Long> bindSupplier(@PathVariable long goods,@PathVariable long candidate,
+            @RequestBody Binding input,@AuthenticationPrincipal AuthUser user){
+        require(user,"warehouse.goods.purchase");
+        require(user,"selection.view");
+        require(user,"purchase.source.bind");
+        if(input.supplierId()!=null&&db.queryForList("""
+            SELECT id FROM suppliers WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE FOR UPDATE
+            """,input.supplierId()).isEmpty())throw new IllegalArgumentException("供应商不存在或已停用");
+        var rows=db.queryForList(SOURCES+" AND c.id=? FOR UPDATE",goods,candidate);
+        if(rows.size()!=1)throw new IllegalArgumentException("此货品的采购来源已不可用");
+        var row=rows.get(0);
+        long revision=((Number)row.get("bindingRevision")).longValue();
+        if(!Objects.equals(input.revision(),revision))throw new IllegalArgumentException("供应商绑定已变化，请重开来源列表");
+        if(Objects.equals(input.supplierId(),row.get("supplierId")))return ApiResponse.ok(revision);
+        long next=revision+1;
+        if(revision==0)
+            db.update("INSERT INTO source_suppliers(candidate_id,supplier_id,revision) VALUES (?,?,?)",candidate,input.supplierId(),next);
+        else if(db.update("UPDATE source_suppliers SET supplier_id=?,revision=? WHERE candidate_id=? AND revision=?",
+                input.supplierId(),next,candidate,revision)!=1)
+            throw new IllegalArgumentException("供应商绑定已变化，请重开来源列表");
+        db.update("INSERT INTO source_supplier_history(candidate_id,revision,supplier_id,changed_by) VALUES (?,?,?,?)",
+                candidate,next,input.supplierId(),user.id());
+        return ApiResponse.ok(next);
+    }
+
+    private void saveSource(long item,long goods,long supplier,Map<String,Object> line,AuthUser user){
         if(line.get("sourceId")==null)return;
         require(user,"selection.view");
         var rows=db.queryForList(SOURCES+" AND c.id=? FOR UPDATE",goods,id(line,"sourceId"));
         if(rows.size()!=1)throw new IllegalArgumentException("来源与货品或采购单位不符，请重新选择");
         var src=rows.get(0);
+        long revision=((Number)src.get("bindingRevision")).longValue();
+        if(!Long.toString(revision).equals(String.valueOf(line.getOrDefault("bindingRevision",0))))
+            throw new IllegalArgumentException("采购来源的供应商已变更，请重新选择来源");
+        if(src.get("supplierId")!=null&&(id(src,"supplierId")!=supplier||((Number)src.get("supplierEnabled")).intValue()!=1))
+            throw new IllegalArgumentException("来源绑定的供应商已停用或与采购单不一致，请按供应商分单");
         if(qty(line,"sourceQuote",true).compareTo(dec(src.get("quote")))!=0||!Objects.equals(line.get("sourceUnit"),src.get("unit")))
             throw new IllegalArgumentException("来源报价或单位已变化，请重新选择");
         db.update("""
@@ -181,7 +217,7 @@ public class GoodsProcurementController {
         db.update("INSERT INTO purchase_orders(po_no,supplier_id,warehouse_id,tracking_no,order_no,expected_arrival_date,note,created_by) VALUES (?,?,?,?,?,?,?,?)",no,supplier,warehouse,body.get("trackingNo"),body.get("orderNo"),blank(body.get("expectedArrivalDate"))?null:body.get("expectedArrivalDate"),body.get("note"),user.id());
         long purchaseId=lastId();Set<Long> seen=new HashSet<>();
         for(Map<String,Object> line:lines){long goods=id(line,"goodsId");ExceptionController.requireTrading(db,goods);if(!seen.add(goods))throw new IllegalArgumentException("同一货品请合并为一行");exists("SELECT COUNT(*) FROM warehouse_goods WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE",goods,"货品不存在或已停用");BigDecimal qty=qty(line,"quantity",true),price=qty(line,"suggestedPrice",false);db.update("INSERT INTO purchase_order_items(purchase_order_id,warehouse_goods_id,ordered_qty,unit_price,total_amount,note) VALUES (?,?,?,?,?,?)",purchaseId,goods,qty,price,qty.multiply(price).setScale(4,RoundingMode.HALF_UP),line.get("note"));
-            saveSource(lastId(),goods,line,user);
+            saveSource(lastId(),goods,supplier,line,user);
         }
         Map<String,Object> result=Map.of("id",purchaseId,"poNo",no);finish("CREATE",body,purchaseId,result);return ApiResponse.ok(result);
     }

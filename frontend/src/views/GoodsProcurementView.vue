@@ -11,7 +11,8 @@
       <el-table v-else-if="tab==='stock'" :data="filteredRows" v-loading="loading" stripe><el-table-column prop="warehouseCode" label="仓库"/><el-table-column label="参考图" width="76"><template #default="{row}"><ProductReferenceImage :reference="goodsImages.get(row.goodsId)" :label="row.goodsCode" /></template></el-table-column><el-table-column prop="goodsCode" label="货品"/><el-table-column prop="goodsName" label="名称"/><el-table-column label="具体位置" min-width="300"><template #default="{row}"><LocationDisplay :location="row"/></template></el-table-column><el-table-column prop="locationTypeName" label="类型"/><el-table-column prop="availableQty" label="可拣数量"/><el-table-column prop="pendingPutawayQty" label="待上架"/><el-table-column prop="averageUnitCost" label="均价（人民币）"/></el-table>
       <el-table v-else :data="filteredRows" v-loading="loading" stripe><el-table-column prop="createdAt" label="时间"><template #default="{row}">{{ formatChinaDateTime(row.createdAt) }}</template></el-table-column><el-table-column prop="documentId" label="单据 ID"/><el-table-column prop="flowType" label="类型"/><el-table-column label="参考图" width="76"><template #default="{row}"><ProductReferenceImage :reference="goodsImages.get(row.goodsId)" :label="row.goodsCode" /></template></el-table-column><el-table-column prop="goodsCode" label="货品"/><el-table-column label="具体位置" min-width="300"><template #default="{row}"><LocationDisplay :location="row"/></template></el-table-column><el-table-column prop="abnormalDelta" label="异常变化"/><el-table-column prop="availableDelta" label="可拣变化"/><el-table-column prop="pendingPutawayDelta" label="待上架变化"/><el-table-column prop="unitCostSnapshot" label="成本快照"/><el-table-column prop="operatorId" label="操作人 ID"/></el-table>
     </el-card>
-    <el-dialog v-model="createVisible" title="新建货品采购单" width="min(1150px,96vw)"><el-form label-position="top"><el-form-item label="供应商"><el-select v-model="createForm.supplierId" filterable><el-option v-for="x in lookups.suppliers" :key="x.id" :label="x.supplierName" :value="x.id"/></el-select></el-form-item><el-form-item label="采购目标仓库"><el-select v-model="createForm.warehouseId"><el-option v-for="x in lookups.warehouses" :key="x.id" :label="x.warehouseName" :value="x.id"/></el-select></el-form-item><el-form-item label="预计到货"><el-date-picker v-model="createForm.expectedArrivalDate" type="date" value-format="YYYY-MM-DD"/></el-form-item><el-form-item label="快递单号"><el-input v-model="createForm.trackingNo"/></el-form-item><el-form-item label="供应商订单号"><el-input v-model="createForm.orderNo"/></el-form-item></el-form><el-table :data="createForm.items"><el-table-column label="仓库货品" min-width="280"><template #default="{row}"><el-select v-model="row.goodsId" filterable @change="suggest(row)"><el-option v-for="x in lookups.goods" :key="x.id" :label="`${x.goodsCode} · ${x.goodsName}`" :value="x.id" style="height:64px"><div class="goods-option"><ProductReferenceImage :reference="goodsImages.get(x.id)" :label="x.goodsCode"/><span>{{ x.goodsCode }} · {{ x.goodsName }}<small>{{ x.specification||'无规格' }} · {{ x.unit||'—' }}</small></span></div></el-option></el-select></template></el-table-column>
+    <el-dialog v-model="createVisible" title="新建货品采购单" width="min(1150px,96vw)"><el-form label-position="top"><el-form-item label="供应商"><el-select v-model="createForm.supplierId" filterable clearable :disabled="supplierLocked||saving" placeholder="手动选择，或由已绑定来源带入"><el-option v-for="x in lookups.suppliers" :key="x.id" :label="x.supplierName" :value="x.id"/></el-select></el-form-item><el-form-item label="采购目标仓库"><el-select v-model="createForm.warehouseId"><el-option v-for="x in lookups.warehouses" :key="x.id" :label="x.warehouseName" :value="x.id"/></el-select></el-form-item><el-form-item label="预计到货"><el-date-picker v-model="createForm.expectedArrivalDate" type="date" value-format="YYYY-MM-DD"/></el-form-item><el-form-item label="快递单号"><el-input v-model="createForm.trackingNo"/></el-form-item><el-form-item label="供应商订单号"><el-input v-model="createForm.orderNo"/></el-form-item></el-form><p v-if="supplierLocked">供应商随已绑定来源锁定。如需更换，请先清除对应来源或另建采购单。</p>
+      <el-table :data="createForm.items"><el-table-column label="仓库货品" min-width="280"><template #default="{row}"><el-select v-model="row.goodsId" filterable @change="suggest(row)"><el-option v-for="x in lookups.goods" :key="x.id" :label="`${x.goodsCode} · ${x.goodsName}`" :value="x.id" style="height:64px"><div class="goods-option"><ProductReferenceImage :reference="goodsImages.get(x.id)" :label="x.goodsCode"/><span>{{ x.goodsCode }} · {{ x.goodsName }}<small>{{ x.specification||'无规格' }} · {{ x.unit||'—' }}</small></span></div></el-option></el-select></template></el-table-column>
       <el-table-column v-if="canSource" label="采购来源 / 原报价" min-width="230">
         <template #default="{row}">
           <el-button link type="primary" :disabled="!row.goodsId||saving" @click="openSources(row)">{{row.sourceId?xp(row.sourceId)+' · 更换':'选来源 / 查历史价'}}</el-button>
@@ -25,19 +26,23 @@
       <el-table-column label="数量" width="170"><template #default="{row}"><el-input-number v-model="row.quantity" :min="0.0001" :precision="4"/></template></el-table-column><el-table-column label="下单单价（元）" width="175"><template #default="{row}"><el-input-number v-model="row.suggestedPrice" :min="0" :precision="4"/></template></el-table-column><el-table-column label="" width="62"><template #default="{$index}"><el-button link type="danger" @click="createForm.items.splice($index,1)">删除</el-button></template></el-table-column></el-table><el-button @click="createForm.items.push({goodsId:null,quantity:1,suggestedPrice:0})">添加货品</el-button><template #footer><el-button @click="createVisible=false">取消</el-button><el-button type="primary" :loading="saving" @click="createPurchase">创建</el-button></template></el-dialog>
     <el-dialog v-model="sourceVisible" :title="'采购来源与实收价 · '+sourceGoods?.goodsCode+' · '+sourceGoods?.goodsName" width="min(1000px,96vw)" append-to-body>
       <div v-loading="sourceBusy">
-        <el-alert :closable="false" type="info" title="选择后带入报价，供应商仍需手动核对。仅在内含单位相同、包装一致时比较价格，按货品单位收货。"/>
+        <el-alert :closable="false" type="info" title="已绑定来源可带入供应商和报价。未绑定来源需手动核对。不同供应商请分单，比较价格前请核对包装。"/>
         <el-table :data="sourceRows" max-height="305" empty-text="没有匹配的已审核来源，仍可手工下单">
           <el-table-column label="来源 / 标题" min-width="200"><template #default="{row}">
             <a :href="row.url" target="_blank" rel="noopener noreferrer">{{xp(row.id)}} ↗</a>
             <div>{{row.title}}</div>
           </template></el-table-column>
-          <el-table-column label="采购规格" min-width="165"><template #default="{row}">
+          <el-table-column label="绑定供应商" min-width="145"><template #default="{row}">
+            <div>{{row.supplierName||'未绑定'}}<el-tag v-if="!Number(row.supplierEnabled)" type="danger">已停用</el-tag></div>
+            <el-button v-if="canBind" link type="primary" @click="editBinding(row)">{{row.supplierId?'维护绑定':'绑定供应商'}}</el-button>
+          </template></el-table-column>
+          <el-table-column label="采购规格" min-width="145"><template #default="{row}">
             {{row.specification}}<div v-if="row.pieces">每{{row.unit}} {{row.pieces}}{{row.pieceUnit}}</div>
             <small v-if="!row.recordedUnit">旧来源，单位待核实</small>
           </template></el-table-column>
           <el-table-column label="报价（元）" width="139"><template #default="{row}">{{row.quote}} / {{row.unit}}</template></el-table-column>
           <el-table-column label="每百内含单位（元）" width="177"><template #default="{row}">{{row.perHundred!=null?row.perHundred+' / 100'+row.pieceUnit:'—'}}</template></el-table-column>
-          <el-table-column width="95"><template #default="{row}"><el-button type="primary" link @click="useSource(row)">选用报价</el-button></template></el-table-column>
+          <el-table-column width="95"><template #default="{row}"><el-button type="primary" link :disabled="!Number(row.supplierEnabled)" @click="useSource(row)">选用报价</el-button></template></el-table-column>
         </el-table>
         <h4>最近 10 笔实收 · 同货品全部供应商</h4>
         <el-table :data="historyRows" max-height="245" empty-text="暂无实收记录">
@@ -49,6 +54,21 @@
           <el-table-column label="实收单价（元）" min-width="140"><template #default="{row}">{{row.price}}{{row.unit?' / '+row.unit:''}}</template></el-table-column>
         </el-table>
       </div>
+    </el-dialog>
+    <el-dialog v-model="bindingVisible" title="维护采购来源供应商" width="min(480px,94vw)" append-to-body :close-on-click-modal="false" :show-close="!bindingSaving" :close-on-press-escape="!bindingSaving">
+      <template v-if="bindingSource">
+        <a :href="bindingSource.url" target="_blank" rel="noopener noreferrer">{{xp(bindingSource.id)}} · {{bindingSource.title}} ↗</a>
+        <p>当前供应商　{{bindingSource.supplierName||'未绑定'}}</p>
+        <el-select v-model="bindingSupplier" filterable clearable placeholder="选择启用的供应商" :disabled="bindingSaving">
+          <el-option v-for="s in lookups.suppliers" :key="s.id" :label="s.supplierName" :value="s.id"/>
+        </el-select>
+        <p>保存立即生效，关闭采购单不会撤销。历史订单不变，已选择该来源的明细需要重新选用报价。</p>
+      </template>
+      <template #footer>
+        <el-button v-if="bindingSource?.supplierId" type="danger" link :disabled="bindingSaving" @click="saveBinding(null)">解除绑定</el-button>
+        <el-button :disabled="bindingSaving" @click="bindingVisible=false">取消</el-button>
+        <el-button type="primary" :loading="bindingSaving" :disabled="!bindingSupplier||bindingSupplier===bindingSource?.supplierId" @click="saveBinding(bindingSupplier)">确认保存</el-button>
+      </template>
     </el-dialog>
     <el-dialog v-model="detailVisible" :title="`采购单明细 · ${detail?.poNo||''}`" width="900px"><el-descriptions v-if="detail" :column="2" border class="purchase-meta"><el-descriptions-item label="采购单号">{{ detail.poNo }}</el-descriptions-item><el-descriptions-item label="采购状态">{{ statusText(detail.status) }}</el-descriptions-item><el-descriptions-item label="供应商">{{ detail.supplierName||'—' }}</el-descriptions-item><el-descriptions-item label="采购仓库">{{ detail.warehouseName||'—' }}</el-descriptions-item><el-descriptions-item label="快递单号">{{ detail.trackingNo||'—' }}</el-descriptions-item><el-descriptions-item label="供应商订单号">{{ detail.orderNo||'—' }}</el-descriptions-item><el-descriptions-item label="预计到货日期">{{ detail.expectedArrivalDate||'—' }}</el-descriptions-item><el-descriptions-item label="创建时间">{{ formatChinaDateTime(detail.createdAt) }}</el-descriptions-item><el-descriptions-item label="备注" :span="2">{{ detail.note||'—' }}</el-descriptions-item></el-descriptions><el-table :data="detail?.items||[]" style="margin-top:16px"><el-table-column label="参考图" width="76"><template #default="{row}"><ProductReferenceImage :reference="goodsImages.get(row.goodsId)" :label="row.goodsCode" /></template></el-table-column><el-table-column prop="goodsCode" label="货品编码" min-width="130"/><el-table-column prop="goodsName" label="货品名称" min-width="160"/><el-table-column prop="unit" label="单位" width="90"/><el-table-column prop="orderedQty" label="采购数量" width="100"/><el-table-column prop="confirmedQty" label="确认数量" width="100"/><el-table-column prop="receivedQty" label="已收数量" width="100"/><el-table-column v-if="canSource" label="下单时的采购来源" min-width="215">
         <template #default="{row}">
@@ -186,14 +206,50 @@ async function openSources(line:any){
   }catch(e){if(seq===sourceRequest){sourceVisible.value=false;ElMessage.error(error(e))}}
   finally{if(seq===sourceRequest)sourceBusy.value=false}
 }
+const canBind=computed(()=>canSource.value&&props.user?.permissions.includes('purchase.source.bind'))
+const supplierLocked=computed(()=>createForm.items.some((line:any)=>line.boundSupplierId))
+const bindingVisible=ref(false),bindingSaving=ref(false),bindingSource=ref<any>(),bindingSupplier=ref<number|null>(null)
+function editBinding(src:any){
+  bindingSource.value=src
+  bindingSupplier.value=null
+  bindingVisible.value=true
+}
+async function saveBinding(supplierId:number|null){
+  if(bindingSaving.value)return
+  const src=bindingSource.value
+  bindingSaving.value=true
+  try{
+    if(!supplierId){
+      try{await ElMessageBox.confirm('解除 '+xp(src.id)+' 与 '+src.supplierName+' 的绑定？','解除绑定',{type:'warning'})}catch{return}
+    }
+    await api(root+'/goods/'+sourceGoods.value.id+'/sources/'+src.id+'/supplier',{
+      method:'POST',body:JSON.stringify({revision:src.bindingRevision,supplierId})
+    })
+    bindingVisible.value=false
+    if(sourceLine.value.sourceId===src.id){
+      suggest(sourceLine.value)
+      if(!supplierLocked.value)createForm.supplierId=null
+    }
+    ElMessage.success('绑定已更新，请选用报价')
+    await openSources(sourceLine.value)
+  }catch(e){ElMessage.error(error(e))}finally{bindingSaving.value=false}
+}
 function useSource(src:any){
   const row=sourceLine.value
   if(row.goodsId!==sourceGoods.value?.id||sourceBusy.value)return
-  Object.assign(row,{sourceId:src.id,sourceUnit:src.unit,sourceQuote:src.quote,sourceSpec:src.specification,suggestedPrice:Number(src.quote)})
+  if(!Number(src.supplierEnabled))return ElMessage.warning('供应商已停用，请先更换绑定')
+  if(src.supplierId){
+    if(createForm.items.some((x:any)=>x!==row&&x.boundSupplierId&&x.boundSupplierId!==src.supplierId))
+      return ElMessage.warning('已有其他供应商的来源，请分单采购')
+    if(createForm.supplierId&&createForm.supplierId!==src.supplierId&&(!row.boundSupplierId||createForm.items.length>1))
+      return ElMessage.warning('请先清除或更换当前供应商，再选用该来源')
+    createForm.supplierId=src.supplierId
+  }
+  Object.assign(row,{boundSupplierId:src.supplierId,bindingRevision:src.bindingRevision,sourceId:src.id,sourceUnit:src.unit,sourceQuote:src.quote,sourceSpec:src.specification,suggestedPrice:Number(src.quote)})
   sourceVisible.value=false
 }
 function suggest(row:any){
-  delete row.sourceId;delete row.sourceUnit;delete row.sourceQuote;delete row.sourceSpec
+  delete row.boundSupplierId;delete row.bindingRevision;delete row.sourceId;delete row.sourceUnit;delete row.sourceQuote;delete row.sourceSpec
   row.suggestedPrice=Number(lookups.goods.find((x:any)=>x.id===row.goodsId)?.referencePrice||0)}
 function error(e:unknown){return e instanceof Error?e.message:'操作失败'}
 async function openDetail(id:number){detail.value=undefined;try{detail.value=await api<any>(`${root}/purchases/${id}`);void goodsImages.load(detail.value.items.map((line:any)=>line.goodsId),true);detailVisible.value=true}catch(e){ElMessage.error(error(e))}}
@@ -211,13 +267,17 @@ async function createPurchase(){
   saving.value=true
   try{
     const payload=JSON.parse(JSON.stringify(createForm))
-    for(const line of payload.items)delete line.sourceSpec
+    for(const line of payload.items){
+      if(line.boundSupplierId&&line.boundSupplierId!==payload.supplierId)return ElMessage.warning('不同供应商请分单采购')
+      delete line.sourceSpec
+      delete line.boundSupplierId
+    }
     if(payload.items.some((line:any)=>line.sourceId)){
       const supplier=lookups.suppliers.find((s:any)=>s.id===payload.supplierId)
       if(!supplier)return ElMessage.warning('请选择供应商')
       try{await ElMessageBox.confirm('请确认所选采购链接均属于供应商「'+supplier.supplierName+'」，且包装数量与货品一致。','核对采购来源',{type:'warning'})}catch{return}
     }
-    const result=await api<any>(`${root}/purchases`,{method:'POST',body:JSON.stringify({...payload,idempotencyKey:key('create',payload)})});committed('create');ElMessage.success(`已创建 ${result.poNo}`);createVisible.value=false;createForm.items=[{goodsId:null,quantity:1,suggestedPrice:0}];createForm.orderNo='';createForm.trackingNo='';await load()}catch(e){ElMessage.error(error(e))}finally{saving.value=false}}
+    const result=await api<any>(`${root}/purchases`,{method:'POST',body:JSON.stringify({...payload,idempotencyKey:key('create',payload)})});committed('create');ElMessage.success(`已创建 ${result.poNo}`);createVisible.value=false;createForm.supplierId=null;createForm.items=[{goodsId:null,quantity:1,suggestedPrice:0}];createForm.orderNo='';createForm.trackingNo='';await load()}catch(e){ElMessage.error(error(e))}finally{saving.value=false}}
 async function confirmPurchase(){saving.value=true;try{const items=detail.value.items.map((x:any)=>({itemId:x.id,confirmedQty:x.confirmInput,reason:x.reason}));await ElMessageBox.confirm(`${detail.value.poNo}\n${items.map((x:any)=>`${detail.value.items.find((line:any)=>line.id===x.itemId)?.goodsCode}：${x.confirmedQty}`).join('\n')}\n确认只更新采购确认数量，不增加库存。`,'确认采购数量');await api(`${root}/purchases/${detail.value.id}/confirm`,{method:'POST',body:JSON.stringify({idempotencyKey:key(`confirm-${detail.value.id}`,items),items})});committed(`confirm-${detail.value.id}`);ElMessage.success('已确认');confirmVisible.value=false;await load()}catch(e){if(e!=='cancel')ElMessage.error(error(e))}finally{saving.value=false}}
 async function receive(all=false){
   if(saving.value)return

@@ -166,10 +166,11 @@ public class SelectionController {
         result.put("packing",decode((String)result.get("packing"),Packing.class));
         result.put("sources",db.queryForList("""
             SELECT c.id,CONCAT('XP-',LPAD(c.id,GREATEST(6,LENGTH(c.id)),'0')) code,c.source_url url,
-                   c.purchase_price price,c.specification,c.title,c.updated_at approvedAt
+                   c.purchase_price price,c.specification,c.title,c.updated_at approvedAt,IF(?,s.supplier_name,NULL) supplierName
             FROM selection_candidates anchor JOIN selection_candidates c ON c.goods_id=anchor.goods_id
+            LEFT JOIN source_suppliers ss ON ss.candidate_id=c.id LEFT JOIN suppliers s ON s.id=ss.supplier_id
             WHERE anchor.id=? AND c.status='APPROVED' ORDER BY c.updated_at DESC,c.id DESC
-            """,id));
+            """,auth.hasPermission(user.id(),"warehouse.goods.purchase"),id));
         if(auth.hasPermission(user.id(),"master.goods.view"))
             result.put("goods",db.queryForList("""
                 SELECT g.id,g.goods_code goodsCode,g.goods_name goodsName,g.unit

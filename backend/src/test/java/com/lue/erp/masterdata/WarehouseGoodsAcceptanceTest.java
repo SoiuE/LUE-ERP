@@ -622,6 +622,25 @@ class WarehouseGoodsAcceptanceTest {
                     var savedLine=items(proc.purchase(po,admin).data(),"items").get(0);
                     assertEquals(new BigDecimal("4.8000"),savedLine.get("totalAmount"));
                     assertEquals(new BigDecimal("1.7500"),((Map<?,?>)savedLine.get("source")).get("quote"));
+                    var bind=new com.lue.erp.warehouse.GoodsProcurementController.Binding(0L,supplier);
+                    assertThrows(AccessDeniedException.class,()->proc.bindSupplier(good,second,bind,denied));
+                    assertEquals(1L,proc.bindSupplier(good,second,bind,admin).data());
+                    assertThrows(IllegalArgumentException.class,()->proc.bindSupplier(good,second,bind,admin));
+                    assertTrue(items(desk.details(id,admin).data(),"sources").stream().anyMatch(x->"supplier44".equals(x.get("supplierName"))));
+                    var bound=new HashMap<String,Object>(line);
+                    bound.put("bindingRevision",1);
+                    db.update("INSERT INTO suppliers(supplier_code,supplier_name) VALUES('S45','supplier45')");
+                    long otherSupplier=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+                    assertThrows(IllegalArgumentException.class,()->proc.create(Map.of("supplierId",otherSupplier,"warehouseId",1,
+                            "idempotencyKey","mismatch45","items",List.of(bound)),admin));
+                    var boundOrder=proc.create(Map.of("supplierId",supplier,"warehouseId",1,"idempotencyKey","match45","items",List.of(bound)),admin);
+                    long boundPo=((Number)boundOrder.data().get("id")).longValue();
+                    assertEquals(2L,proc.bindSupplier(good,second,new com.lue.erp.warehouse.GoodsProcurementController.Binding(1L,otherSupplier),admin).data());
+                    assertEquals("supplier44",proc.purchase(boundPo,admin).data().get("supplierName"));
+                    assertEquals(3L,proc.bindSupplier(good,second,new com.lue.erp.warehouse.GoodsProcurementController.Binding(2L,null),admin).data());
+                    assertThrows(IllegalArgumentException.class,()->proc.create(Map.of("supplierId",supplier,"warehouseId",1,
+                            "idempotencyKey","stale45","items",List.of(bound)),admin));
+                    assertEquals(3,db.queryForObject("SELECT COUNT(*) FROM source_supplier_history WHERE candidate_id=?",Integer.class,second));
                     var invalid=new HashMap<String,Object>(line);
                     invalid.put("sourceId",id);
                     assertThrows(IllegalArgumentException.class,()->proc.create(Map.of("supplierId",supplier,"warehouseId",1,

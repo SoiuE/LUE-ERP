@@ -72,6 +72,9 @@
           <el-table-column label="采购链接" width="140"><template #default="{row}">
             <a :href="row.url" target="_blank" rel="noopener noreferrer">{{row.code}} ↗</a>
           </template></el-table-column>
+          <el-table-column v-if="user?.permissions.includes('warehouse.goods.purchase')" label="当前供应商" min-width="120">
+            <template #default="{row}">{{row.supplierName||'未绑定'}}</template>
+          </el-table-column>
           <el-table-column prop="title" label="标题" show-overflow-tooltip/>
           <el-table-column prop="specification" label="采购规格" show-overflow-tooltip/>
           <el-table-column prop="price" label="报价（元）" width="120"/>
