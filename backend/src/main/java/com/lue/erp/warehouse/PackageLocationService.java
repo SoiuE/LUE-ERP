@@ -36,7 +36,6 @@ public class PackageLocationService {
         if(qty.signum()<=0)throw new IllegalArgumentException("包材实耗量必须大于零");validLocation(warehouse,location);
         String category=db.query("SELECT category FROM package_materials WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE",r->r.next()?r.getString(1):null,material);
         if(category==null)throw new IllegalArgumentException("包材不存在或已停用");
-        if("STOCKING_CONSUMPTION".equals(flowType)&&!"PRODUCT_PACKAGING".equals(category))throw new IllegalArgumentException("平台仓备货仅消耗产品包装");
         db.update("INSERT IGNORE INTO package_stocks(material_id,warehouse_id) VALUES (?,?)",material,warehouse);
         BigDecimal total=Objects.requireNonNull(db.queryForObject("SELECT available_qty FROM package_stocks WHERE warehouse_id=? AND material_id=? FOR UPDATE",BigDecimal.class,warehouse,material));
         Map<String,Object> cost=db.query("SELECT located_qty,total_cost,average_unit_cost FROM package_location_costs WHERE warehouse_id=? AND material_id=? FOR UPDATE",r->r.next()?Map.of("located_qty",r.getBigDecimal(1),"total_cost",r.getBigDecimal(2),"average_unit_cost",r.getBigDecimal(3)):null,warehouse,material);

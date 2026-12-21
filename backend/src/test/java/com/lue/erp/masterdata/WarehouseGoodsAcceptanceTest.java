@@ -662,6 +662,45 @@ class WarehouseGoodsAcceptanceTest {
         });
     }
 
+    @Test void sharedPackPlanAndWarehouseCostPreview(){
+        var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            long sku=sku(),good=goods("pack47");
+            db.update("UPDATE warehouse_goods SET reference_purchase_price=2.25 WHERE id=?",good);
+            controller.createVersion(sku,Map.of("changeReason","packing47","items",List.of(
+                    new HashMap<>(Map.of("warehouseGoodsId",good,"quantity",2)))),admin,request);
+            db.update("""
+                INSERT INTO package_materials(material_code,material_name,category,unit,unit_price) VALUES
+                ('B47','Bag','PRODUCT_PACKAGING','pcs',0.1),('L47','Label','SHIPPING_MATERIAL','pcs',0.05)
+                """);
+            db.update("""
+                UPDATE skus SET default_product_packaging_plan=JSON_ARRAY(JSON_OBJECT('materialCode','B47','quantity',1)),
+                   default_shipping_material_plan=JSON_ARRAY(JSON_OBJECT('materialCode','L47','quantity',2)) WHERE id=?
+                """,sku);
+            assertThrows(AccessDeniedException.class,()->controller.costPreview(sku,1L,denied));
+            var quote=controller.costPreview(sku,1L,admin).data();
+            assertEquals(3,items(quote,"items").size());
+            assertEquals(new BigDecimal("4.7000"),quote.get("total"));
+            db.update("INSERT INTO warehouse_goods_costs(warehouse_id,warehouse_goods_id,quantity,total_cost,average_unit_cost) VALUES(1,?,10,25,2.5)",good);
+            db.update("INSERT INTO package_location_costs(warehouse_id,material_id,located_qty,total_cost,average_unit_cost) SELECT 1,id,10,2,0.2 FROM package_materials WHERE material_code='B47'");
+            assertEquals(new BigDecimal("5.3000"),controller.costPreview(sku,null,admin).data().get("total"));
+            var service=new com.lue.erp.warehouse.FulfillmentGoodsService(db,new ObjectMapper());
+            for(String type:List.of("JIT_ORDER","PLATFORM_WAREHOUSE_STOCKING")){
+                db.update("INSERT INTO fulfillment_documents(document_no,document_type,shop_identifier,source_document_id) VALUES(?,?,'Shop47',?)","P47"+type,type,type);
+                long doc=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+                db.update("INSERT INTO fulfillment_document_items(document_id,source_line_key,platform_sku,ordered_qty,sku_id) VALUES(?,'p47','P47',3,?)",doc,sku);
+                long item=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+                db.update("INSERT INTO fulfillment_dispatches(dispatch_no,document_id,dispatch_sequence,idempotency_key,warehouse_id,created_by) VALUES(?,?,1,?,1,1)","D47"+type,doc,type);
+                long dispatch=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+                db.update("INSERT INTO fulfillment_dispatch_items(dispatch_id,document_item_id,planned_qty) VALUES(?,?,3)",dispatch,item);
+                var suggested=service.packageSuggestions(dispatch,1,Map.of(item,BigDecimal.valueOf(3)));
+                assertEquals(2,suggested.size());
+                assertEquals(0,BigDecimal.valueOf(6).compareTo((BigDecimal)suggested.get(1).get("suggestedQty")));
+            }
+        });
+    }
+
     @Test void purchaseFeesUseConfirmedQuantityValueOrWeight(){
         var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
         tx.executeWithoutResult(status->{

@@ -27,6 +27,85 @@ public class WarehouseGoodsController {
         this.db = db; this.auth = auth; this.json = json;
     }
 
+    @GetMapping("/api/skus/{skuId}/cost-preview")
+    @Transactional(readOnly=true)
+    public ApiResponse<Map<String,Object>> costPreview(@PathVariable long skuId,
+            @RequestParam(required=false) Long warehouseId,@AuthenticationPrincipal AuthUser user){
+        viewCompositions(user);
+        auth.requirePermission(user.id(),"sku.cost.preview");
+        requireSku(skuId);
+        var warehouses=db.queryForList("SELECT id,warehouse_name name FROM warehouses WHERE status='ACTIVE' ORDER BY is_default DESC,id");
+        if(warehouses.isEmpty())throw new IllegalArgumentException("没有启用的仓库");
+        long wh=warehouseId==null?((Number)warehouses.get(0).get("id")).longValue():warehouseId;
+        if(warehouses.stream().noneMatch(x->((Number)x.get("id")).longValue()==wh))
+            throw new IllegalArgumentException("请选择启用仓库");
+        var rows=new ArrayList<Map<String,Object>>();
+        var warnings=new ArrayList<String>();
+        var codes=new TreeSet<String>(String.CASE_INSENSITIVE_ORDER);
+        LocalDate today=LocalDate.now(BUSINESS_ZONE);
+        var versions=db.queryForList("""
+            SELECT id FROM sku_composition_versions WHERE sku_id=? AND status='ACTIVE'
+            AND (effective_from IS NULL OR effective_from<=?) AND (effective_to IS NULL OR effective_to>=?)
+            """,Long.class,skuId,today,today);
+        if(versions.size()>1)throw new IllegalArgumentException("存在多个生效的组成版本，请先处理");
+        if(!versions.isEmpty()){
+            rows.addAll(db.queryForList("""
+                SELECT 'GOODS' kind,g.goods_code code,g.goods_name name,g.barcode,g.unit,i.quantity qty,
+                    IF(c.quantity>0 AND c.cost_status='ACTUAL',c.average_unit_cost,g.reference_purchase_price) price,
+                    IF(c.quantity>0 AND c.cost_status='ACTUAL','仓库均价','参考采购价') priceSource,
+                    IF(g.status='ACTIVE' AND g.is_deleted=FALSE,1,0) enabled
+                FROM sku_composition_items i JOIN warehouse_goods g ON g.id=i.warehouse_goods_id
+                LEFT JOIN warehouse_goods_costs c ON c.warehouse_goods_id=g.id AND c.warehouse_id=?
+                WHERE i.version_id=? AND i.substitute_for_item_id IS NULL ORDER BY i.id
+                """,wh,versions.get(0)));
+        }
+        for(var row:rows){
+            codes.add(row.get("code").toString());
+            if(row.get("barcode")!=null)codes.add(row.get("barcode").toString());
+            if(((Number)row.get("enabled")).intValue()==0)throw new IllegalArgumentException("组成货品已停用："+row.get("code"));
+        }
+        boolean complete=!rows.isEmpty();
+        if(!complete)warnings.add("没有生效的主要货品组成，仅展示包材成本");
+        int goodsCount=rows.size();
+        var plans=db.queryForMap("SELECT default_product_packaging_plan,default_shipping_material_plan FROM skus WHERE id=?",skuId);
+        for(String field:List.of("default_product_packaging_plan","default_shipping_material_plan")){
+            String raw=Objects.toString(plans.get(field),"");
+            if(raw.isBlank())continue;
+            String category=field.equals("default_product_packaging_plan")?"PRODUCT_PACKAGING":"SHIPPING_MATERIAL";
+            try{
+                var plan=json.readTree(raw);
+                if(!plan.isArray())throw new IllegalArgumentException("包材方案格式无效");
+                for(var item:plan){
+                    String code=item.path("materialCode").asText();
+                    if(!codes.add(code))throw new IllegalArgumentException("货品与包材或包材之间重复："+code);
+                    var materials=db.queryForList("""
+                        SELECT m.category kind,m.material_code code,m.material_name name,m.unit,
+                          IF(c.located_qty>0,c.average_unit_cost,m.unit_price) price,
+                          IF(c.located_qty>0,'仓库均价','包材档案价') priceSource
+                        FROM package_materials m LEFT JOIN package_location_costs c ON c.material_id=m.id AND c.warehouse_id=?
+                        WHERE m.material_code=? AND m.category=? AND m.status='ACTIVE' AND m.is_deleted=FALSE
+                        """,wh,code,category);
+                    if(materials.isEmpty())throw new IllegalArgumentException("包材已停用、分类变化或不存在："+code);
+                    var material=materials.get(0);
+                    material.put("qty",item.hasNonNull("quantity")?positive(item.get("quantity").asText(),"包材用量"):BigDecimal.ONE);
+                    rows.add(material);
+                }
+            }catch(java.io.IOException e){throw new IllegalArgumentException("包材方案格式无效",e);}
+        }
+        if(rows.size()==goodsCount)warnings.add("未配置包材，包材按零计算");
+        BigDecimal goodsCost=BigDecimal.ZERO,packageCost=BigDecimal.ZERO;
+        for(var row:rows){
+            BigDecimal price=new BigDecimal(Objects.toString(row.get("price"),"0"));
+            if(price.signum()==0)warnings.add(row.get("code")+" 单价为零，请核实");
+            BigDecimal amount=price.multiply((BigDecimal)row.get("qty")).setScale(4,java.math.RoundingMode.HALF_UP);
+            row.put("amount",amount);
+            if("GOODS".equals(row.get("kind")))goodsCost=goodsCost.add(amount);
+            else packageCost=packageCost.add(amount);
+        }
+        return ApiResponse.ok(Map.of("warehouses",warehouses,"warehouseId",wh,"items",rows,"warnings",warnings,
+                "goodsCost",goodsCost,"packageCost",packageCost,"total",goodsCost.add(packageCost),"complete",complete));
+    }
+
     @GetMapping("/api/skus/{skuId}/product-details")
     public ApiResponse<Map<String,Object>> productDetails(@PathVariable long skuId,@AuthenticationPrincipal AuthUser u) {
         auth.requirePermission(u.id(),"master.skus.view"); requireSku(skuId);

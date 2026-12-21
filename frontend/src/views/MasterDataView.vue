@@ -14,12 +14,42 @@
           <template #default="scope"><el-tag v-if="column.key === 'status'" :type="scope.row.status === 'ACTIVE' ? 'success' : 'info'" effect="light" size="small">{{ scope.row.status === 'ACTIVE' ? '启用' : '已停用' }}</el-tag><el-tag v-else-if="column.key === 'category'" :type="scope.row.category === 'PRODUCT_PACKAGING' ? 'warning' : 'primary'" effect="light" size="small">{{ categoryName(scope.row.category) }}</el-tag><span v-else-if="column.money">¥ {{ formatMoney(scope.row[column.key]) }}</span><span v-else-if="column.key === 'supplierName'">{{ scope.row.supplierName || '—' }}</span><span v-else>{{ scope.row[column.key] ?? '—' }}</span></template>
         </el-table-column>
         <el-table-column prop="updatedAt" label="最近更新" min-width="160"><template #default="scope">{{ formatDate(scope.row.updatedAt) }}</template></el-table-column>
-        <el-table-column label="操作" fixed="right" :width="kind==='skus'?250:176"><template #default="scope"><el-button v-if="kind==='skus'" link type="success" @click="openSkuDetails(scope.row)">详情 / 多图</el-button><template v-if="canManage"><el-button link type="primary" @click="openEdit(scope.row)">编辑</el-button><el-button v-if="scope.row.status === 'ACTIVE'" link type="warning" @click="deactivate(scope.row)">停用</el-button><el-button link type="danger" @click="softDelete(scope.row)">删除</el-button></template></template></el-table-column>
+        <el-table-column label="操作" fixed="right" :width="canCost?330:kind==='skus'?250:176"><template #default="scope"><el-button v-if="kind==='skus'" link type="success" @click="openSkuDetails(scope.row)">详情 / 多图</el-button><el-button v-if="canCost" link type="primary" @click="showCost(scope.row)">成本试算</el-button><template v-if="canManage"><el-button link type="primary" @click="openEdit(scope.row)">编辑</el-button><el-button v-if="scope.row.status === 'ACTIVE'" link type="warning" @click="deactivate(scope.row)">停用</el-button><el-button link type="danger" @click="softDelete(scope.row)">删除</el-button></template></template></el-table-column>
       </el-table>
       <div class="master-pagination"><span>共 {{ total }} 条</span><el-pagination v-model:current-page="page" v-model:page-size="pageSize" :page-sizes="[10,20,50,100]" layout="sizes, prev, pager, next" :total="total" @current-change="load" @size-change="onSizeChange"/></div>
     </div>
 
+    <el-dialog v-model="costVisible" :title="'单件成本试算 · '+(costSku?.internalSku||'')" width="min(960px,96vw)" destroy-on-close>
+      <div v-loading="costBusy" style="min-height:180px">
+        <template v-if="costData">
+          <el-select :model-value="costData.warehouseId" style="width:235px" :disabled="costBusy" @change="changeWarehouse">
+            <el-option v-for="wh in costData.warehouses" :key="wh.id" :value="wh.id" :label="wh.name"/>
+          </el-select>
+          <p>{{costSku.productName}} · 每销售 1 件，JIT 与备货仓发共用同一包装方案。</p>
+          <div class="cost-totals">
+            <div>货品成本<strong>{{costData.complete?'¥'+formatMoney(costData.goodsCost):'缺少组成'}}</strong></div>
+            <div>包材成本<strong>¥{{formatMoney(costData.packageCost)}}</strong></div>
+            <div>单件合计<strong>{{costData.complete?'¥'+formatMoney(costData.total):'暂无法合计'}}</strong></div>
+          </div>
+          <el-alert v-for="tip in costData.warnings" :key="tip" type="warning" :closable="false" :title="tip"/>
+          <el-table :data="costData.items" max-height="350" empty-text="请维护货品组成和包材">
+            <el-table-column label="类别" width="125"><template #default="{row}">{{row.kind==='GOODS'?'货品':categoryName(row.kind)}}</template></el-table-column>
+            <el-table-column label="编码 / 名称" min-width="165"><template #default="{row}"><b>{{row.code}}</b><div>{{row.name}}</div></template></el-table-column>
+            <el-table-column label="单件用量" width="115"><template #default="{row}">{{row.qty}} {{row.unit}}</template></el-table-column>
+            <el-table-column label="单价（元）" prop="price" min-width="118"/>
+            <el-table-column label="取价依据" prop="priceSource" width="120"/>
+            <el-table-column label="小计（元）" min-width="120" align="right"><template #default="{row}">{{formatMoney(row.amount)}}</template></el-table-column>
+          </el-table>
+          <p>按当前生效的主货品计算，替代件不重复计入。优先取所选仓库均价，缺少可用成本时采用档案价。试算不扣库存，实际发货按确认的用量记账。</p>
+        </template>
+      </div>
+      <template #footer>
+        <el-button @click="costVisible=false">关闭</el-button>
+        <el-button v-if="canManage" type="primary" :disabled="costBusy" @click="costVisible=false;openEdit(costSku)">编辑 SKU 与包材</el-button>
+      </template>
+    </el-dialog>
     <el-dialog v-model="dialogVisible" :title="`${editingId ? '编辑' : '新增'}${config.shortName}`" width="min(760px, calc(100vw - 32px))" destroy-on-close>
+      <el-alert v-if="kind==='skus'" type="info" :closable="false" title="两类包材同时用于 JIT 和备货仓发。数量按单件 SKU 填写，保存后可在成本试算中查看合计。"/>
       <el-form :model="form" label-position="top" class="master-form" @submit.prevent>
         <el-form-item v-for="field in config.fields" :key="field.key" :label="field.label" :required="field.required" :class="{ 'span-two': field.wide }">
           <template v-if="field.type === 'packagePlan'">
@@ -89,6 +119,28 @@ const materialSearch = reactive<Record<string,string>>({PRODUCT_PACKAGING:'',SHI
 const page = ref(1); const pageSize = ref(20); const total = ref(0); const loading = ref(false); const saving = ref(false)
 const query = ref(''); const statusFilter = ref(''); const categoryFilter = ref(''); const dialogVisible = ref(false); const editingId = ref<number>()
 const form = reactive<Record<string,any>>({})
+const canCost=computed(()=>props.kind==='skus'&&['sku.cost.preview','master.compositions.view','master.skus.view'].every(p=>props.user?.permissions.includes(p)))
+const costVisible=ref(false),costBusy=ref(false),costData=ref<any>(),costSku=ref<any>()
+let costRequest=0
+async function showCost(row:Record<string,any>){
+  costSku.value=row
+  costData.value=undefined
+  costVisible.value=true
+  await changeWarehouse()
+}
+async function changeWarehouse(warehouseId?:number){
+  const request=++costRequest
+  costBusy.value=true
+  try{
+    const data=await api<any>('/api/skus/'+costSku.value.id+'/cost-preview'+(warehouseId?'?warehouseId='+warehouseId:''))
+    if(request===costRequest)costData.value=data
+  }catch(e){
+    if(request===costRequest){
+      ElMessage.error(e instanceof Error?e.message:'读取成本失败')
+      if(!costData.value)costVisible.value=false
+    }
+  }finally{if(request===costRequest)costBusy.value=false}
+}
 const skuImages = useProductReferences('SKU')
 onMounted(() => { load(); if (props.kind === 'skus') loadSuppliers() })
 watch(() => props.kind, () => { page.value=1; query.value=''; statusFilter.value=''; categoryFilter.value=''; load(); if (props.kind === 'skus') loadSuppliers() })
@@ -135,3 +187,10 @@ function categoryName(category:string){return category==='PRODUCT_PACKAGING'?'�
 function formatMoney(value:any){return Number(value||0).toFixed(4)}
 function formatDate(value:any){return formatChinaDateTime(value)}
 </script>
+
+<style scoped>
+.cost-totals{display:grid;grid-template-columns:repeat(auto-fit,minmax(155px,1fr));gap:12px;margin:16px 0}
+.cost-totals div{padding:16px;background:#f3f6fa;border-radius:8px}
+.cost-totals strong{display:block;font-size:20px;color:#17324f;margin-top:6px}
+.cost-totals div:last-child{background:#e5f4ef}.cost-totals div:last-child strong{color:#126951}
+</style>
