@@ -1,5 +1,6 @@
 <template>
   <section class="master-page">
+    <PricingDialog ref="pricing" :manage="user?.permissions.includes('pricing.rules')"/>
     <div class="management-head">
       <div><div class="eyebrow">PRODUCT DATA <span>/</span> SELECTION</div>
         <h1>选品中心</h1><p>从采购链接建立候选记录。提交待审只保留 XP 编号，不生成货品、SKU 或库存。</p>
@@ -136,6 +137,7 @@
         <p v-else>需要店铺查看权限才能设置目标店铺和提审。</p>
         <el-form-item label="备注"><el-input v-model="draft.notes" type="textarea" :rows="4" maxlength="1000" show-word-limit/></el-form-item>
       </el-form>
+      <el-button v-if="user?.permissions.includes('pricing.quote')" type="primary" plain :disabled="busy" @click="pricing?.open({type:'XP',id:draft.id,label:draft.code})">按已保存规格定价与核价</el-button>
       <el-divider content-position="left">选品素材</el-divider>
       <template v-if="draft.photos">
         <p class="hint">共 {{draft.photos.length}} / 20 张。上传后图片立即进入图片库，保存草稿或提交后才关联选品。移除关联保留原图。</p>
@@ -219,10 +221,12 @@
   </section>
 </template>
 <script setup lang="ts">
+import PricingDialog from '../components/PricingDialog.vue'
 import {computed,onMounted,ref} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import ImageAssetPicture from '../components/ImageAssetPicture.vue'
 import {api,type AuthUser} from '../api'
+const pricing=ref<InstanceType<typeof PricingDialog>>()
 const props=defineProps<{user?:AuthUser}>()
 const edit=computed(()=>props.user?.permissions.includes('selection.edit'))
 const canReview=computed(()=>props.user?.permissions.includes('selection.approve'))

@@ -1,5 +1,6 @@
 <template>
   <section class="master-page">
+    <PricingDialog ref="pricing" :manage="user?.permissions.includes('pricing.rules')"/>
     <div class="management-head"><div><div class="eyebrow">MASTER DATA <span> / </span> {{ config.english }}</div><h1>{{ config.title }}</h1><p>{{ config.description }}</p></div><el-button v-if="canManage" type="primary" @click="openCreate">＋ 新增{{ config.shortName }}</el-button></div>
     <div class="master-toolbar">
       <el-input v-model="query" clearable :placeholder="`搜索${config.shortName}名称、编码…`" class="master-search" @keyup.enter="searchNow" @clear="searchNow"><template #prefix><el-icon><Search /></el-icon></template></el-input>
@@ -45,7 +46,8 @@
       </div>
       <template #footer>
         <el-button @click="costVisible=false">关闭</el-button>
-        <el-button v-if="canManage" type="primary" :disabled="costBusy" @click="costVisible=false;openEdit(costSku)">编辑 SKU 与包材</el-button>
+        <el-button v-if="user?.permissions.includes('pricing.quote')" type="primary" :disabled="costBusy||!costData?.complete" @click="pricing?.open({type:'SKU',id:costSku.id,label:costSku.internalSku,warehouseId:costData.warehouseId,goodsCost:costData.goodsCost,packageCost:costData.packageCost})">定价与核价</el-button>
+        <el-button v-if="canManage" :disabled="costBusy" @click="costVisible=false;openEdit(costSku)">编辑 SKU 与包材</el-button>
       </template>
     </el-dialog>
     <el-dialog v-model="dialogVisible" :title="`${editingId ? '编辑' : '新增'}${config.shortName}`" width="min(760px, calc(100vw - 32px))" destroy-on-close>
@@ -89,6 +91,7 @@
 </template>
 
 <script setup lang="ts">
+import PricingDialog from '../components/PricingDialog.vue'
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -99,6 +102,7 @@ import { useProductReferences } from '../utils/productReferences'
 import { formatChinaDateTime } from '../utils/chinaTime'
 
 type Field = { key: string; label: string; type?: 'number'|'textarea'|'json'|'packagePlan'; category?:'PRODUCT_PACKAGING'|'SHIPPING_MATERIAL'; required?: boolean; wide?: boolean; money?: boolean; maxlength?: number; hint?:string; options?: {label:string;value:string}[] }
+const pricing=ref<InstanceType<typeof PricingDialog>>()
 const props = defineProps<{ kind: 'shops'|'skus'|'suppliers'|'materials'; user?: AuthUser }>()
 const router = useRouter()
 const commonStatus: Field = { key: 'status', label: '状态', options: [{label:'启用',value:'ACTIVE'},{label:'停用',value:'INACTIVE'}] }
