@@ -19,7 +19,8 @@ public class SelectionFlowController {
     public record Change(long shopId,String suffix,BigDecimal price){}
     public record Plan(Long ruleId,BigDecimal packaging,List<Change> overrides){}
     public record Line(long shopId,String suffix,BigDecimal suggested,BigDecimal price){}
-    public record Snapshot(Plan plan,List<Line> lines){}
+    public record Supply(String suffix,BigDecimal cost,BigDecimal targetProfit,BigDecimal discount,BigDecimal suggested,BigDecimal price){}
+    public record Snapshot(Plan plan,List<Line> lines,List<Supply> supply){}
     public record Estimate(BigDecimal price,List<Long> shops,List<SelectionController.Spec> specs,Plan plan){}
     public record Progress(long revision,String stage,String folder){}
     public record Claim(long revision,String claimKey){}
@@ -30,13 +31,42 @@ public class SelectionFlowController {
     public ApiResponse<?> rules(@AuthenticationPrincipal AuthUser u){
         auth.requirePermission(u.id(),"pricing.quote");
         auth.requirePermission(u.id(),"selection.view");
-        return ApiResponse.ok(db.queryForList("""
-            SELECT r.id,r.name,r.version_no versionNo,r.discount_pct discount,r.target_profit targetProfit,r.fixed_cost fixedCost
+        var rows=db.queryForList("""
+            SELECT r.id,r.name,r.version_no versionNo,r.discount_pct discount,r.target_profit targetProfit,r.fixed_cost fixedCost,r.rounding
             FROM pricing_rules r WHERE r.discount_pct IS NOT NULL AND NOT EXISTS
             (SELECT 1 FROM pricing_rules n WHERE n.name=r.name AND n.version_no>r.version_no) ORDER BY r.name
-            """));
+            """);
+        rows.add(0,Map.of("id",-1L,"name","基础公式","versionNo",1,"discount",70,"targetProfit",2,"fixedCost",0));
+        var selected=defaultRule(db);
+        for(var row:rows)if(row.get("id").equals(selected)){
+            var first=new LinkedHashMap<>(row);
+            first.put("isDefault",true);
+            rows.set(rows.indexOf(row),first);
+            break;
+        }
+        return ApiResponse.ok(rows);
+    }
+    static Long defaultRule(JdbcTemplate db){
+        return db.queryForObject("""
+            SELECT COALESCE((SELECT MAX(n.id) FROM pricing_rules n JOIN pricing_rules r ON r.name=n.name
+                WHERE r.id=d.rule_id AND n.fixed_cost=0 AND n.rounding='CENT' AND n.discount_pct>0
+                AND NOT EXISTS (SELECT 1 FROM pricing_rules v WHERE v.name=n.name AND v.version_no>n.version_no)),-1)
+            FROM selection_price_default d WHERE d.id=1
+            """,Long.class);
+    }
+    public record DefaultRule(long ruleId){}
+    @PostMapping("/default") @Transactional
+    public ApiResponse<Long> setDefault(@RequestBody DefaultRule input,@AuthenticationPrincipal AuthUser u){
+        auth.requirePermission(u.id(),"selection.view");
+        auth.requirePermission(u.id(),"pricing.rules");
+        auth.requirePermission(u.id(),"pricing.quote");
+        var r=rule(db,input.ruleId());
+        check(((BigDecimal)r.get("fixed_cost")).signum()==0&&"CENT".equals(r.get("rounding")),"默认公式需使用零固定费用及向上取到分");
+        db.update("UPDATE selection_price_default SET rule_id=?,updated_by=? WHERE id=1",input.ruleId()==-1?null:input.ruleId(),u.id());
+        return ApiResponse.ok(input.ruleId());
     }
     static Map<String,Object> rule(JdbcTemplate db,long id){
+        if(id==-1)return Map.of("target_profit",BigDecimal.valueOf(2),"discount_pct",BigDecimal.valueOf(70),"rounding","CENT","fixed_cost",BigDecimal.ZERO);
         var rows=db.queryForList("""
             SELECT * FROM pricing_rules r WHERE id=? AND discount_pct>0 AND NOT EXISTS
             (SELECT 1 FROM pricing_rules n WHERE n.name=r.name AND n.version_no>r.version_no)
@@ -51,30 +81,33 @@ public class SelectionFlowController {
         var pack=Objects.requireNonNullElse(p.packaging(),BigDecimal.ZERO);
         check(pack.signum()>=0&&pack.scale()<=4&&pack.precision()<=14,"请核对单件包装费");
         var lines=new ArrayList<Line>();
+        var supply=new ArrayList<Supply>();
         var edits=new HashMap<String,BigDecimal>();
         if(p.overrides()!=null)for(var c:p.overrides()){
             check(c!=null&&c.price()!=null&&c.price().signum()>0&&c.price().scale()<=2&&c.price().compareTo(BigDecimal.TEN.pow(16))<0,"修改价必须大于零且最多两位小数");
             check(edits.put(c.shopId()+":"+c.suffix(),c.price())==null,"请勿重复改价");
         }
-        if(e.price()!=null&&e.specs()!=null&&e.shops()!=null){
-            check(e.shops().size()<=200&&e.specs().size()<=100,"规格或店铺数量超限");
+        var shops=e.shops()==null?List.<Long>of():e.shops();
+        if(e.price()!=null&&e.specs()!=null){
+            check(shops.size()<=200&&e.specs().size()<=100,"规格或店铺数量超限");
             for(var s:e.specs()){
                 check(s!=null&&s.units()!=null&&s.units().signum()>0&&s.suffix()!=null&&s.suffix().matches("[a-zA-Z0-9]{1,32}"),"请补齐销售规格后缀及用量");
                 var base=e.price().multiply(s.units()).setScale(4,RoundingMode.HALF_UP);
-                var amount=base.add(pack).add((BigDecimal)r.get("fixed_cost")).add((BigDecimal)r.get("target_profit"));
-                String rounding=r.get("rounding").toString();
-                var suggested=amount.movePointRight(2).divide((BigDecimal)r.get("discount_pct"),
-                    "TENTH".equals(rounding)?1:2,"NEAREST".equals(rounding)?RoundingMode.HALF_UP:RoundingMode.CEILING);
-                for(var shop:e.shops()){
+                var amount=base.add((BigDecimal)r.get("target_profit"));
+                var suggested=amount.movePointRight(2).divide((BigDecimal)r.get("discount_pct"),2,RoundingMode.CEILING);
+                var common=Objects.requireNonNullElse(edits.remove("0:"+s.suffix()),suggested);
+                check(common.signum()>0&&common.compareTo(BigDecimal.TEN.pow(14))<0,"供货价须大于零且整数部分不超过 14 位");
+                supply.add(new Supply(s.suffix(),base,(BigDecimal)r.get("target_profit"),((BigDecimal)r.get("discount_pct")).movePointLeft(2),suggested,common));
+                for(var shop:shops){
                     check(shop!=null,"请选择有效店铺");
-                    var price=Objects.requireNonNullElse(edits.remove(shop+":"+s.suffix()),suggested);
+                    var price=Objects.requireNonNullElse(edits.remove(shop+":"+s.suffix()),common);
                     check(price.signum()>0&&price.compareTo(BigDecimal.TEN.pow(16))<0,"请核对定价范围");
                     lines.add(new Line(shop,s.suffix(),suggested,price));
                 }
             }
         }
         check(edits.isEmpty(),"店铺或规格已变化，请重新核对改价");
-        return new Snapshot(p,lines);
+        return new Snapshot(p,lines,supply);
     }
     @PostMapping("/estimate")
     public ApiResponse<Snapshot> estimate(@RequestBody Estimate e,@AuthenticationPrincipal AuthUser u){
@@ -117,7 +150,7 @@ public class SelectionFlowController {
         return ApiResponse.ok(rows);
     }
     private List<Map<String,Object>> specs(long id){
-        return db.queryForList("SELECT suffix,units,length_cm lengthCm,width_cm widthCm,height_cm heightCm FROM selection_specs WHERE candidate_id=? ORDER BY position_no",id);
+        return db.queryForList("SELECT suffix,units,weight_kg weightKg,length_cm lengthCm,width_cm widthCm,height_cm heightCm FROM selection_specs WHERE candidate_id=? ORDER BY position_no",id);
     }
     @PostMapping("/images/{id}") @Transactional
     public ApiResponse<?> progress(@PathVariable long id,@RequestBody Progress input,@AuthenticationPrincipal AuthUser u){
@@ -146,7 +179,7 @@ public class SelectionFlowController {
             """,after);
         for(var row:rows){
             var prices=db.queryForList("""
-                SELECT p.price,p.platform_sku platformSku,s.internal_sku internalSku,s.specification,s.length lengthCm,s.width widthCm,s.height heightCm,
+                SELECT p.price,s.weight weightKg,p.platform_sku platformSku,s.internal_sku internalSku,s.specification,s.length lengthCm,s.width widthCm,s.height heightCm,
                 EXISTS(SELECT 1 FROM shop_sku_mappings m WHERE m.sku_id=p.sku_id AND m.shop_id=p.shop_id
                  AND m.platform_sku=p.platform_sku AND m.is_deleted=FALSE AND m.status='ACTIVE') mapped
                 FROM selection_listing_prices p JOIN skus s ON s.id=p.sku_id AND s.status='ACTIVE' AND s.is_deleted=FALSE

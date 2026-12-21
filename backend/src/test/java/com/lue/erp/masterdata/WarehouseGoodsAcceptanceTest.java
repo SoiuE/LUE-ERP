@@ -624,6 +624,24 @@ class WarehouseGoodsAcceptanceTest {
         flow.progress(id,last,admin);
         flow.progress(id,last,admin);
     }
+    @Test void selectionDefaultAndSupplyBeforeChoosingShops(){
+        new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class)).executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var flow=new SelectionFlowController(db,context.getBean(AuthService.class));
+            flow.setDefault(new SelectionFlowController.DefaultRule(-1L),admin);
+            var plan=new SelectionFlowController.Plan(SelectionFlowController.defaultRule(db),BigDecimal.ZERO,List.of());
+            var spec=new SelectionController.Spec("A",BigDecimal.ONE);
+            var estimate=SelectionFlowController.compute(db,new SelectionFlowController.Estimate(new BigDecimal("2.25"),List.of(),List.of(spec),plan));
+            assertTrue(estimate.lines().isEmpty());
+            assertEquals(new BigDecimal("6.08"),estimate.supply().get(0).price());
+            var id=plan52().ruleId();
+            flow.setDefault(new SelectionFlowController.DefaultRule(id),admin);
+            assertEquals(id,SelectionFlowController.defaultRule(db));
+            var manual=new SelectionFlowController.Plan(id,BigDecimal.ZERO,List.of(new SelectionFlowController.Change(0,"A",BigDecimal.TEN)));
+            var quote=SelectionFlowController.compute(db,new SelectionFlowController.Estimate(BigDecimal.ONE,List.of(1L,2L),List.of(spec),manual));
+            assertEquals(List.of(BigDecimal.TEN,BigDecimal.TEN),quote.lines().stream().map(SelectionFlowController.Line::price).toList());
+        });
+    }
     @Test void selectionReviewCreatesOneSharedGoodsRecord(){
         var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
         tx.executeWithoutResult(status->{
@@ -636,7 +654,7 @@ class WarehouseGoodsAcceptanceTest {
                 new RackPlan(1,"RC","XPQ-A","XPQ",1,1,List.of(1),false,false),true,admin,request);
             db.update("INSERT INTO image_assets(source_type,object_key,created_by) VALUES('UPLOAD','test41',1)");
             long asset=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
-            var specs=List.of(new SelectionController.Spec("1Roll",BigDecimal.ONE,BigDecimal.TEN,null,null),new SelectionController.Spec("2Rolls",BigDecimal.valueOf(2),BigDecimal.valueOf(20),null,null));
+            var specs=List.of(new SelectionController.Spec("1Roll",BigDecimal.ONE,BigDecimal.TEN,null,null,new BigDecimal("0.048")),new SelectionController.Spec("2Rolls",BigDecimal.valueOf(2),BigDecimal.valueOf(20),null,null,new BigDecimal("0.048")));
             for(int n=1;n<=2;n++){
                 String url="https://detail.1688.com/offer/777777"+n+".html";
                 desk.add(new SelectionController.Batch(List.of(url)),admin);
@@ -666,6 +684,7 @@ class WarehouseGoodsAcceptanceTest {
                 assertEquals(0,new BigDecimal("7.86").compareTo(db.queryForObject("SELECT price FROM selection_listing_prices WHERE candidate_id=? AND shop_id=2 AND platform_sku LIKE '%2Rolls'",BigDecimal.class,id)));
                 var task=db.queryForObject("SELECT id FROM selection_draft_tasks WHERE candidate_id=? AND shop_id=1",Long.class,id);
                 assertTrue(flow.drafts(0,admin).data().toString().contains("11.99"));
+                assertTrue(flow.drafts(0,admin).data().toString().contains("weightKg=0.048"));
                 var claim=new SelectionFlowController.Claim(4,"test_worker_52");
                 assertEquals("CLAIMED",flow.claim(task,claim,admin).data());
                 assertEquals("RESUME",flow.claim(task,claim,admin).data());
@@ -745,6 +764,8 @@ class WarehouseGoodsAcceptanceTest {
                 for(int k=0;k<2;k++){
                     var child=linked.get(k);
                     var detail=controller.productDetails(((Number)child.get("id")).longValue(),admin).data();
+                    assertEquals(0,new BigDecimal("0.048").compareTo((BigDecimal)detail.get("weightKg")));
+                    assertEquals(0,new BigDecimal(k==0?"4.65":"7.86").compareTo((BigDecimal)detail.get("supplyPrice")));
                     assertEquals((k+1)*10,((Number)detail.get("length")).intValue());
                     assertEquals(2,items(child,"shops").size());
                     assertEquals(detail.get("compositionPrice"),child.get("compositionPrice"));

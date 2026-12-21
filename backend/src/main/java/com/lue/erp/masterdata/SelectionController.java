@@ -104,7 +104,8 @@ public class SelectionController {
     }
     private String code(String key){return db.queryForObject("SELECT "+XP+" FROM selection_candidates c WHERE source_key=? FOR UPDATE",String.class,key);}
 
-    public record Spec(String suffix,BigDecimal units,BigDecimal lengthCm,BigDecimal widthCm,BigDecimal heightCm){
+    public record Spec(String suffix,BigDecimal units,BigDecimal lengthCm,BigDecimal widthCm,BigDecimal heightCm,BigDecimal weightKg){
+        public Spec(String suffix,BigDecimal units,BigDecimal lengthCm,BigDecimal widthCm,BigDecimal heightCm){this(suffix,units,lengthCm,widthCm,heightCm,null);}
         public Spec(String suffix,BigDecimal units){this(suffix,units,null,null,null);}
     }
     public record MobileEntry(String url,Draft draft){}
@@ -262,7 +263,7 @@ public class SelectionController {
         if(auth.hasPermission(user.id(),"selection.approve")&&auth.hasPermission(user.id(),"warehouse.locations.view"))
             result.put("warehouses",db.queryForList("SELECT id,warehouse_name name FROM warehouses WHERE status='ACTIVE' ORDER BY is_default DESC,id"));
         result.put("specs",db.queryForList("""
-            SELECT s.suffix,s.units,s.length_cm lengthCm,s.width_cm widthCm,s.height_cm heightCm,ROUND(s.units*c.purchase_price,4) cost
+            SELECT s.suffix,s.units,s.length_cm lengthCm,s.width_cm widthCm,s.height_cm heightCm,s.weight_kg weightKg,ROUND(s.units*c.purchase_price,4) cost
             FROM selection_specs s JOIN selection_candidates c ON c.id=s.candidate_id
             WHERE s.candidate_id=? ORDER BY s.position_no
             """,id));
@@ -297,6 +298,9 @@ public class SelectionController {
             if(spec==null||!clean(spec.suffix(),32).matches("[A-Za-z0-9]{1,32}")||spec.units()==null||
                spec.units().signum()<=0||spec.units().scale()>4||spec.units().compareTo(BigDecimal.TEN.pow(14))>=0)
                 throw new IllegalArgumentException("规格后缀限英文字母和数字，消耗数量须为正数且最多四位小数");
+            var kg=spec.weightKg();
+            if(kg!=null&&(kg.signum()<=0||kg.stripTrailingZeros().scale()>4||kg.compareTo(BigDecimal.TEN.pow(8))>=0))
+                throw new IllegalArgumentException("每个销售规格的重量须大于零，单位 kg，最多四位小数");
             for(var size:Arrays.asList(spec.lengthCm(),spec.widthCm(),spec.heightCm()))
                 if(size!=null&&(size.signum()<=0||size.scale()>3||size.compareTo(BigDecimal.valueOf(1000000))>0))
                     throw new IllegalArgumentException("销售规格尺寸须为正数，最多三位小数，不超过 1000000 cm");
@@ -327,8 +331,8 @@ public class SelectionController {
             throw new IllegalArgumentException("请使用具有图片库权限的账号核对素材后提审");
         db.update("DELETE FROM selection_specs WHERE candidate_id=?",id);
         int pos=0;
-        for(Spec spec:d.specs())db.update("INSERT INTO selection_specs(candidate_id,position_no,suffix,units,length_cm,width_cm,height_cm) VALUES(?,?,?,?,?,?,?)",
-                id,pos++,spec.suffix().trim(),spec.units(),spec.lengthCm(),spec.widthCm(),spec.heightCm());
+        for(Spec spec:d.specs())db.update("INSERT INTO selection_specs(candidate_id,position_no,suffix,units,length_cm,width_cm,height_cm,weight_kg) VALUES(?,?,?,?,?,?,?,?)",
+                id,pos++,spec.suffix().trim(),spec.units(),spec.lengthCm(),spec.widthCm(),spec.heightCm(),spec.weightKg());
         if(d.shops()!=null){
             db.update("DELETE FROM selection_shops WHERE candidate_id=?",id);
             for(Long shop:d.shops())db.update("INSERT INTO selection_shops(candidate_id,shop_id) VALUES(?,?)",id,shop);

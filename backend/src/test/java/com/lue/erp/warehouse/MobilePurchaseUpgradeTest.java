@@ -42,7 +42,7 @@ class MobilePurchaseUpgradeTest {
         String schema="lue_goods_acceptance_"+Long.toUnsignedString(System.nanoTime());
         new JdbcTemplate(new DriverManagerDataSource(url.replace("/lue_goods_acceptance?","/mysql?"),"root","")).execute("CREATE DATABASE "+schema+" CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci");
         DataSource ds=new DriverManagerDataSource(url.replace("/lue_goods_acceptance?","/"+schema+"?"),"root","");db=new JdbcTemplate(ds);
-        Flyway.configure().dataSource(ds).target("51").cleanDisabled(true).load().migrate();
+        Flyway.configure().dataSource(ds).target("52").cleanDisabled(true).load().migrate();
         db.update("INSERT INTO users(id,username,password_hash,display_name) VALUES (1,'goods-admin','unused','Goods Admin')");
         db.update("INSERT INTO roles(id,code,name) VALUES (1,'ADMIN','Admin')");
         db.update("INSERT INTO user_roles(user_id,role_id) VALUES (1,1)");

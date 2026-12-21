@@ -139,7 +139,7 @@ public class WarehouseGoodsController {
     @GetMapping("/api/skus/{skuId}/product-details")
     public ApiResponse<Map<String,Object>> productDetails(@PathVariable long skuId,@AuthenticationPrincipal AuthUser u) {
         auth.requirePermission(u.id(),"master.skus.view"); requireSku(skuId);
-        Map<String,Object> result=db.queryForMap("SELECT id,internal_sku internalSku,product_name productName,length,width,height,specification,barcode,status,note FROM skus WHERE id=? AND is_deleted=FALSE",skuId);
+        Map<String,Object> result=db.queryForMap("SELECT id,internal_sku internalSku,product_name productName,length,width,height,weight weightKg,supply_price supplyPrice,specification,barcode,status,note FROM skus WHERE id=? AND is_deleted=FALSE",skuId);
         if(auth.hasPermission(u.id(),"master.compositions.view")&&auth.hasPermission(u.id(),"master.goods.view"))
             SkuCompositionSummary.enrich(db,List.of(result));
         if(auth.hasPermission(u.id(),"master.mappings.view"))result.put("mappings",db.queryForList("SELECT m.id,m.sku_id skuId,m.shop_id shopId,s.shop_name shopName,s.shop_identifier shopIdentifier,m.platform_sku platformSku,m.platform_product_id platformProductId,m.platform_product_name platformProductName,(SELECT price FROM selection_listing_prices q WHERE q.shop_id=m.shop_id AND q.sku_id=m.sku_id AND q.platform_sku=m.platform_sku) listingPrice,m.status FROM shop_sku_mappings m JOIN shops s ON s.id=m.shop_id WHERE m.sku_id=? AND m.is_deleted=FALSE ORDER BY m.id DESC",skuId));

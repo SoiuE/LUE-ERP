@@ -13,6 +13,8 @@
           <el-descriptions-item label="名称">{{ sku.productName }}</el-descriptions-item>
           <el-descriptions-item label="货品编码">{{ sku.goodsCodes || '—' }}</el-descriptions-item>
           <el-descriptions-item label="组成采购价（元）">{{sku.compositionPrice??'—'}} {{sku.priceBasis}}</el-descriptions-item>
+          <el-descriptions-item label="供货价（元）">{{sku.supplyPrice??'—'}}</el-descriptions-item>
+          <el-descriptions-item label="重量（kg）">{{sku.weightKg??'—'}}</el-descriptions-item>
           <el-descriptions-item label="长 × 宽 × 高（cm）">{{sku.length??'—'}} × {{sku.width??'—'}} × {{sku.height??'—'}}</el-descriptions-item>
           <el-descriptions-item label="规格">{{ sku.specification || '—' }}</el-descriptions-item>
           <el-descriptions-item label="状态">{{ sku.status==='ACTIVE'?'启用':'停用' }}</el-descriptions-item>
@@ -110,7 +112,7 @@ type Goods={id:number;goodsCode:string;goodsName:string;specification?:string;un
 type Line={id:number;goodsCode:string;goodsName:string;warehouseGoodsId:number;quantity:number;unit:string;substituteForItemId:number|null;note?:string}
 type Version={id:number;versionNo:number;status:string;effectiveFrom?:string;effectiveTo?:string;changeReason:string;createdAt:string;createdBy:number;deactivationReason?:string;deactivatedAt?:string;items:Line[]}
 type Mapping={id:number;shopId:number;shopName:string;shopIdentifier:string;skuId:number;platformSku:string;platformProductId?:string;platformProductName?:string;listingPrice?:number;status:string}
-type Sku={id:number;internalSku:string;productName:string;goodsCodes?:string;compositionPrice?:number;priceBasis?:string;length?:number;width?:number;height?:number;specification?:string;status:string;note?:string;mappings?:Mapping[]}
+type Sku={id:number;internalSku:string;productName:string;goodsCodes?:string;compositionPrice?:number;priceBasis?:string;weightKg?:number;supplyPrice?:number;length?:number;width?:number;height?:number;specification?:string;status:string;note?:string;mappings?:Mapping[]}
 type Preview={versionNo:number;salesQuantity:number;effectiveDate:string;items:Array<Line&{requiredQuantity:number;alternatives:Array<Line&{requiredQuantity:number}>}>}
 type ComponentRow={key:string;warehouseGoodsId?:number;quantity:number;parentKey:string|null;note:string}
 type Shop={id:number;shopName:string;shopIdentifier:string}

@@ -1,11 +1,26 @@
 <template>
   <section :class="mobileEntry?'phone-selection':'master-page'">
     <template v-if="!mobileEntry">
-    <PricingDialog ref="pricing" :manage="user?.permissions.includes('pricing.rules')"/>
+    <el-dialog v-model="formulaOpen" title="通用定价公式" width="min(520px,94vw)" append-to-body>
+      <p>供货价 =（规格采购成本 + 利润）÷ 折扣，向上取到分。新选品自动使用默认公式，规格模板绑定的公式优先。</p>
+      <el-select v-model="chosen" style="width:100%">
+        <el-option v-for="x in defaults" :key="x.id" :label="ruleLabel(x)" :value="x.id"/>
+      </el-select>
+      <el-button type="primary" style="margin-top:12px" :disabled="!chosen||chosen===defaultId" :loading="savingRule" @click="setDefault">设为默认</el-button>
+      <el-button :disabled="!chosen" @click="copyRule">复制并修改</el-button>
+      <el-divider>新增公式</el-divider>
+      <el-form label-position="top">
+        <el-form-item label="公式名称"><el-input v-model.trim="formula.name" maxlength="60" placeholder="例如 日常七折"/></el-form-item>
+        <el-form-item label="利润（元）"><el-input-number v-model="formula.targetProfit" :min="0" :precision="4" :controls="false"/></el-form-item>
+        <el-form-item label="折扣（0 到 1，不含 0）"><el-input-number v-model="formula.factor" :min="0.000001" :max="1" :precision="6" :controls="false"/></el-form-item>
+      </el-form>
+      <el-button :loading="savingRule" @click="createRule">保存并选中</el-button>
+    </el-dialog>
     <div class="management-head">
       <div><div class="eyebrow">PRODUCT DATA <span>/</span> SELECTION</div>
         <h1>选品中心</h1><p>从采购链接建立候选记录。先核对规格、店铺和定价，再采集与处理图片。最终审核通过后才生成店铺 SKU 和草稿任务。</p>
       </div>
+      <el-button v-if="user?.permissions.includes('pricing.rules')&&user?.permissions.includes('pricing.quote')" @click="openFormula">定价公式</el-button>
       <el-button v-if="edit&&user?.permissions.includes('menu.mobile')" @click="showQr">手机选品</el-button>
       <el-button v-if="edit" type="primary" @click="importing=true;results=[];links=''">＋ 录入链接</el-button>
     </div>
@@ -147,23 +162,39 @@
             <el-form-item label="每采购单位内含数量"><el-input-number v-model="draft.packing.pieces" :precision="0" :min="1" :max="1000000" :controls="false" placeholder="500"/></el-form-item>
             <el-form-item label="内含单位"><el-input v-model.trim="draft.packing.pieceUnit" placeholder="贴" maxlength="16"/></el-form-item>
           </div>
-          <div class="measurements">
-            <el-form-item v-for="field in measures.slice(3)" :key="field.key" :label="field.label">
-              <el-input-number style="width:100%" v-model="draft.packing[field.key]" :min="0.001" :max="1000000" :precision="3" :controls="false" placeholder="选填"/>
-            </el-form-item>
-          </div>
+          <p v-if="draft.packing.weightG" class="hint">原采购单位重量 {{draft.packing.weightG/1000}} kg，仅供参考。</p>
           <p v-if="draft.packing.lengthCm||draft.packing.widthCm||draft.packing.heightCm" class="hint">历史采购单位尺寸（cm）为 {{draft.packing.lengthCm??'—'}} × {{draft.packing.widthCm??'—'}} × {{draft.packing.heightCm??'—'}}，仅供核对，不自动套用到销售规格。</p>
-          <p class="hint">重量按一个采购单位填写，尺寸按下方销售规格填写。内含数量用于换算展示，不改变库存单位。</p>
+          <p class="hint">每个销售 SKU 单独填写实测重量（kg）及尺寸，重量不随用量换算。内含数量用于换算展示，不改变库存单位。</p>
         </template>
         <el-divider content-position="left">销售规格与采购成本</el-divider>
+        <template v-if="writable&&user?.permissions.includes('pricing.quote')">
+          <el-form-item label="定价公式 ·（采购成本 + 利润）÷ 折扣">
+            <el-select v-model="draft.ruleId" @visible-change="(v:boolean)=>v&&loadRules()">
+              <el-option v-for="x in rules" :key="x.id" :value="x.id" :label="ruleLabel(x)"/>
+            </el-select>
+          </el-form-item>
+          <el-button v-if="templateId&&user?.permissions.includes('selection.templates.manage')" @click="bindPrice">绑定至所选规格模板</el-button>
+          <el-button v-if="draft.overrides?.length" @click="draft.overrides=[]">清除手动改价</el-button>
+          <p class="hint">仅套用利润与折扣，向上取到分。手动供货价优先，清空恢复自动价。</p>
+          <p v-if="estimateError" style="color:#b53923">{{estimateError}}</p>
+        </template>
         <div class="variants" v-for="(spec,i) in draft.specs" :key="i">
           <el-form-item label="规格后缀"><el-input v-model.trim="spec.suffix" placeholder="如 1Roll" maxlength="32"/></el-form-item>
           <el-form-item label="消耗采购单位"><el-input-number style="width:100%" v-model="spec.units" :min="0.0001" :precision="4" :controls="false"/></el-form-item>
           <el-form-item label="采购成本（元）"><div><b>{{cost(draft.price,spec.units)}}</b>
             <div v-if="spec.units && draft.packing?.pieces && draft.packing.pieceUnit" class="hint">共 {{multiply(spec.units,draft.packing.pieces)}} {{draft.packing.pieceUnit}}</div>
-            <div v-if="spec.units && draft.packing?.weightG" class="hint">约 {{multiply(spec.units,draft.packing.weightG)}} g</div></div></el-form-item>
-          <el-button link type="danger" @click="draft.specs.splice(i,1)">移除</el-button>
+          </div></el-form-item>
+          <el-form-item label="自动定价">
+            <b>{{supplyFor(spec)?.suggested??'—'}}</b>
+          </el-form-item>
+          <el-form-item label="供货价（元）">
+            <el-input-number v-if="writable&&user?.permissions.includes('pricing.quote')" style="width:100%" :model-value="overrideFor(common(spec))??supplyFor(spec)?.suggested" @change="(v:number|null|undefined)=>changePrice(common(spec),v)" :min="0.01" :precision="2" :controls="false" placeholder="自动"/>
+            <b v-else>{{supplyFor(spec)?.price??'—'}}</b>
+            <el-button v-if="writable&&overrideFor(common(spec))!=null" link type="primary" @click="changePrice(common(spec),null)">恢复自动价</el-button>
+          </el-form-item>
+          <el-button link type="danger" @click="removeSpec(i)">移除</el-button>
           <div class="dimensions">
+            <el-form-item label="SKU 重量（kg）"><el-input-number style="width:100%" v-model="spec.weightKg" :min="0.0001" :max="99999999.9999" :precision="4" :controls="false" placeholder="如 0.048"/></el-form-item>
             <el-form-item v-for="field in measures.slice(0,3)" :key="field.key" :label="field.label">
               <el-input-number style="width:100%" v-model="spec[field.key]" :min="0.001" :max="1000000" :precision="3" :controls="false" placeholder="选填"/>
             </el-form-item>
@@ -171,37 +202,23 @@
         </div>
         <el-button v-if="writable" :disabled="draft.specs?.length>=100" @click="addSpec()">＋ 添加销售规格</el-button>
         <p class="hint">采购成本按采购单价 × 消耗量计算，不含运费和平台费用。后缀限英文字母及数字。</p>
-        <el-form-item v-if="draft.options" label="目标店铺">
+        <el-form-item v-if="draft.options" label="上架店铺（可多选）">
           <el-select v-model="draft.shops" multiple filterable placeholder="选择一个或多个店铺">
             <el-option v-for="shop in draft.options" :key="shop.id" :value="shop.id" :disabled="!Number(shop.enabled)"
               :label="shop.name+' · '+(shop.prefix||'前缀待配置')+(Number(shop.enabled)?'':'（已停用）')"/>
           </el-select>
         </el-form-item>
         <p v-else>需要店铺查看权限才能设置目标店铺和提审。</p>
-        <section v-if="user?.permissions.includes('pricing.quote')" class="flow">
-          <h3>店铺 SKU 定价（元）</h3>
-          <template v-if="writable">
-            <el-form-item label="定价模板">
-              <el-select v-model="draft.ruleId" clearable placeholder="选择模板，或在下方管理定价模板" @visible-change="(v:boolean)=>v&&loadRules()">
-                <el-option v-for="x in rules" :key="x.id" :label="x.name+' · V'+x.versionNo+' · '+x.discount+'%'" :value="x.id"/>
-              </el-select>
-            </el-form-item>
-            <el-form-item label="每件包装费（元）"><el-input-number v-model="draft.packaging" :min="0" :precision="4" :controls="false"/></el-form-item>
-            <el-button v-if="templateId&&user?.permissions.includes('selection.templates.manage')" :disabled="!draft.ruleId" @click="bindPrice">将当前定价绑定至所选规格模板</el-button>
-            <p>按采购用量、包装费、固定费用、目标利润及折扣自动计算。修改价优先，清空恢复自动价。存为规格模板时一并绑定所选定价版本。</p>
-            <el-button v-if="draft.overrides?.length" @click="draft.overrides=[]">清除手动改价</el-button>
-            <p v-if="estimateError" style="color:#b53923">{{estimateError}}</p>
-            <p v-else-if="!prices.length">请选择定价模板，补齐采购单价、销售规格和店铺。</p>
-          </template>
+        <section v-if="prices.length&&(!writable||draft.overrides?.some((x:any)=>x.shopId>0))" class="flow">
+          <h3>{{writable?'历史店铺单独改价优先，可清空恢复规格供货价':'各店铺上架价格（元）'}}</h3>
           <div v-for="line in prices" :key="line.shopId+':'+line.suffix" class="price-row">
             <span>{{shopName(line.shopId)}} · {{line.suffix}}<br/>自动价 ¥{{line.suggested}}</span>
             <el-input-number v-if="writable" :model-value="overrideFor(line)" @update:model-value="(v:number|undefined|null)=>changePrice(line,v)" :min="0.01" :precision="2" :controls="false" :placeholder="String(line.suggested)"/>
-            <strong>¥{{writable?(overrideFor(line)??line.suggested):line.price}}</strong>
+            <strong>¥{{writable?(overrideFor(line)??overrideFor(common(line))??line.suggested):line.price}}</strong>
           </div>
         </section>
         <el-form-item label="备注"><el-input v-model="draft.notes" type="textarea" :rows="4" maxlength="1000" show-word-limit/></el-form-item>
       </el-form>
-      <el-button v-if="!mobileEntry&&user?.permissions.includes('pricing.quote')" type="primary" plain :disabled="busy" @click="pricing?.open({type:'XP',id:draft.id,label:draft.code})">管理定价模板与试算</el-button>
       <el-divider content-position="left">选品素材</el-divider>
       <template v-if="draft.photos">
         <p class="hint">共 {{draft.photos.length}} / 20 张。上传后图片立即进入图片库，保存草稿或提交后才关联选品。移除关联保留原图。</p>
@@ -291,12 +308,10 @@
   </section>
 </template>
 <script setup lang="ts">
-import PricingDialog from '../components/PricingDialog.vue'
 import {computed,onMounted,ref,nextTick,watch} from 'vue'
 import {ElMessage,ElMessageBox} from 'element-plus'
 import ImageAssetPicture from '../components/ImageAssetPicture.vue'
 import {api,type AuthUser} from '../api'
-const pricing=ref<InstanceType<typeof PricingDialog>>()
 const props=defineProps<{user?:AuthUser;mobileEntry?:boolean}>()
 const edit=computed(()=>props.user?.permissions.includes('selection.edit'))
 const canReview=computed(()=>props.user?.permissions.includes('selection.approve'))
@@ -366,6 +381,46 @@ function search(){void load(1)}
 const rules=ref<any[]>([]),folder=ref(''),quotes=ref<any[]>([]),estimateError=ref(''),estimating=ref(false)
 const stageName=(stage:string)=>({PENDING:'待采集图片',COLLECTED:'已采集 · 待处理',PROCESSED:'图片已处理'} as Record<string,string>)[stage]||'—'
 const shopName=(id:number)=>draft.value.options?.find((s:any)=>s.id===id)?.name||('店铺 '+id)
+const supplies=ref<any[]>([])
+const common=(spec:any)=>({shopId:0,suffix:spec.suffix})
+function supplyFor(spec:any){
+  return (writable.value?supplies.value:draft.value.snapshot?.supply)?.find((x:any)=>x.suffix===spec.suffix)
+}
+const formulaOpen=ref(false),savingRule=ref(false),chosen=ref<number>()
+const formula=ref({name:'',targetProfit:2,factor:0.7})
+const defaults=computed(()=>rules.value.filter(x=>x.id===-1||(!Number(x.fixedCost)&&x.rounding==='CENT')))
+const defaultId=computed(()=>rules.value.find(x=>x.isDefault)?.id)
+const ruleLabel=(x:any)=>x.name+' · 利润 '+x.targetProfit+' 元 · 折扣 '+Number((x.discount/100).toFixed(6))+(x.isDefault?'（默认）':'')
+async function openFormula(){
+  await loadRules()
+  chosen.value=defaultId.value
+  formulaOpen.value=true
+}
+function copyRule(){
+  const rule=defaults.value.find(x=>x.id===chosen.value)
+  if(rule)formula.value={name:'',targetProfit:Number(rule.targetProfit),factor:Number((rule.discount/100).toFixed(6))}
+}
+async function createRule(){
+  const {name,targetProfit,factor}=formula.value
+  if(!name||targetProfit==null||!factor)return ElMessage.warning('请补齐名称、利润和折扣')
+  savingRule.value=true
+  try{
+    const body=JSON.stringify({name,targetProfit,discount:Number((factor*100).toFixed(4)),fixed:0,rounding:'CENT',previous:null})
+    chosen.value=await api<number>('/api/pricing/rules',{method:'POST',body})
+    await loadRules()
+    formula.value.name=''
+    ElMessage.success('已保存，可点击“设为默认”用于新选品')
+  }catch(e){ElMessage.error((e as Error).message)}finally{savingRule.value=false}
+}
+async function setDefault(){
+  savingRule.value=true
+  try{
+    await api('/api/selection/flow/default',{method:'POST',body:JSON.stringify({ruleId:chosen.value})})
+    await loadRules()
+    ElMessage.success('默认公式已更新')
+    formulaOpen.value=false
+  }catch(e){ElMessage.error((e as Error).message)}finally{savingRule.value=false}
+}
 const prices=computed(()=>writable.value?quotes.value:draft.value.snapshot?.lines||[])
 function overrideFor(line:any){return draft.value.overrides?.find((x:any)=>x.shopId===line.shopId&&x.suffix===line.suffix)?.price}
 function changePrice(line:any,price:number|undefined|null){
@@ -375,6 +430,7 @@ function changePrice(line:any,price:number|undefined|null){
 }
 async function loadRules(){
   if(!props.user?.permissions.includes('pricing.quote'))return
+  rules.value=[]
   try{rules.value=await api<any[]>('/api/selection/flow/rules')}catch(e){ElMessage.error((e as Error).message)}
 }
 async function refreshFlow(){
@@ -397,7 +453,7 @@ async function markImages(){
     await refreshFlow()
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
-function specPayload({suffix,units,lengthCm,widthCm,heightCm}:any){return {suffix,units,lengthCm,widthCm,heightCm}}
+function specPayload({suffix,units,lengthCm,widthCm,heightCm,weightKg}:any){return {suffix,units,lengthCm,widthCm,heightCm,weightKg}}
 const mobileUrl=location.origin+'/mobile/selection',qrOpen=ref(false),qr=ref<HTMLCanvasElement>()
 const mobileResult=ref('')
 async function showQr(){
@@ -417,9 +473,9 @@ async function startMobile(){
   mobileResult.value=''
   try{
     const data=await api<any>('/api/selection/mobile-options')
-    void loadRules()
+    await loadRules()
     categories.value=data.categories
-    draft.value={...data,code:'手机录入',packaging:0,overrides:[],url:'',status:'DRAFT',revision:0,packing:{},specs:[],shops:data.options?[]:undefined}
+    draft.value={...data,code:'手机录入',ruleId:defaultId.value,packaging:0,overrides:[],url:'',status:'DRAFT',revision:0,packing:{},specs:[],shops:data.options?[]:undefined}
     templateId.value=undefined;templates.value=[]
     drawer.value=true
   }catch(e){mobileResult.value=(e as Error).message}
@@ -432,6 +488,10 @@ const writable=computed(()=>edit.value&&draft.value.status==='DRAFT')
 const sort=ref('desc'),unsaved=ref(false)
 let initial='',pending:any
 function changeSort({order}:{order:string}){sort.value=order==='ascending'?'asc':'desc';search()}
+function removeSpec(i:number){
+  const [removed]=draft.value.specs.splice(i,1)
+  draft.value.overrides=draft.value.overrides.filter((x:any)=>x.suffix!==removed.suffix)
+}
 function addSpec(){
   let n=1
   while(draft.value.specs.some((x:any)=>x.suffix?.toLowerCase()===(n===1?'1roll':n+'rolls')))n++
@@ -458,7 +518,7 @@ async function removeDraft(row:any){
     await load(page.value)
   }catch(e){if(e instanceof Error)ElMessage.error(e.message)}finally{busy.value=false}
 }
-const measures=[{key:'lengthCm',label:'长（cm）'},{key:'widthCm',label:'宽（cm）'},{key:'heightCm',label:'高（cm）'},{key:'weightG',label:'单份重量（g）'}]
+const measures=[{key:'lengthCm',label:'长（cm）'},{key:'widthCm',label:'宽（cm）'},{key:'heightCm',label:'高（cm）'}]
 function multiply(units:number,factor:number){
   if(units>=1e14||!Number.isFinite(units))return '—'
   const raw=(BigInt(units.toFixed(4).replace('.',''))*BigInt(Number(factor).toFixed(3).replace('.',''))).toString().padStart(8,'0')
@@ -481,9 +541,9 @@ async function bindPrice(){
   const t=templates.value.find((x:any)=>x.id===id)
   if(!id||!t||!draft.value.ruleId||busy.value)return
   try{
-    await ElMessageBox.confirm('更新「'+t.data.name+'」的定价版本及包装费？不更改已保存的选品和各店铺手动改价。','确认模板绑定')
+    await ElMessageBox.confirm('更新「'+t.data.name+'」的利润与折扣？不更改已保存的选品和各店铺手动改价。','确认模板绑定')
     busy.value=true
-    await api('/api/selection/templates/'+id+'/bind-price',{method:'POST',body:JSON.stringify({ruleId:draft.value.ruleId,packaging:draft.value.packaging||0})})
+    await api('/api/selection/templates/'+id+'/bind-price',{method:'POST',body:JSON.stringify({ruleId:draft.value.ruleId,packaging:0})})
     await loadTemplates()
     templateId.value=id
     ElMessage.success('已绑定，后续套用该规格模板时自动带出定价')
@@ -498,7 +558,7 @@ async function templateAction(action:'apply'|'create'|'archive'){
     const d=draft.value
     if(action==='create'){
       const {value}=await ElMessageBox.prompt('保存采购规格、包装、销售规格和定价模板绑定。单独改价、图片及店铺不保存。','保存品类模板',{inputPattern:/^.{1,60}$/,inputErrorMessage:'名称为 1 至 60 字'})
-      const body=JSON.stringify({name:value,specification:d.specification,packing:d.packing,specs:d.specs.map(specPayload),ruleId:d.ruleId,packaging:d.packaging||0})
+      const body=JSON.stringify({name:value,specification:d.specification,packing:d.packing,specs:d.specs.map(specPayload),ruleId:d.ruleId,packaging:0})
       const id=await api<number>('/api/selection/templates?categoryId='+d.categoryId,{method:'POST',body})
       await loadTemplates()
       templateId.value=id
@@ -510,7 +570,7 @@ async function templateAction(action:'apply'|'create'|'archive'){
     }else{
       await ElMessageBox.confirm('套用「'+t.data.name+'」将替换当前采购规格、包装参数和销售规格及绑定的定价模板。将重置手动改价，请核对后保存。','套用模板')
       const {specification,packing,specs}=JSON.parse(JSON.stringify(t.data))
-      Object.assign(d,{specification,packing,specs,ruleId:t.data.ruleId,packaging:t.data.packaging||0,overrides:[]})
+      Object.assign(d,{specification,packing,specs,ruleId:t.data.ruleId??defaultId.value,packaging:0,overrides:[]})
     }
   }catch(e){if(e!=='cancel'&&e!=='close')ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
@@ -527,9 +587,10 @@ async function open(row:any){
     const detail=await api<any>('/api/selection/'+row.id)
     if(detail.revision!==row.revision){await load(page.value);return ElMessage.warning('资料已更新，请重新打开')}
     linkExisting.value=false;keyword.value="";selected.value=null;matches.value=[]
-    draft.value={...row,...detail,packing:detail.packing||{},overrides:[],packaging:0,...detail.snapshot?.plan}
+    await loadRules()
+    draft.value={...row,...detail,packing:detail.packing||{},ruleId:defaultId.value,...detail.snapshot?.plan,overrides:detail.snapshot?.plan?.overrides||[],packaging:0}
     folder.value=detail.imageFolder||''
-    void loadRules()
+
     initial=JSON.stringify(draft.value)
     void loadTemplates()
     review.value={reason:'',unit:detail.packing?.unit||'',warehouseId:detail.warehouses?.length===1?detail.warehouses[0].id:null,
@@ -586,16 +647,16 @@ async function add(){
     await load()
   }catch(e){ElMessage.error((e as Error).message)}finally{busy.value=false}
 }
-watch(()=>JSON.stringify([drawer.value,draft.value.id,draft.value.price,draft.value.specs,draft.value.shops,draft.value.ruleId,draft.value.packaging]),(_,__,cleanup)=>{
+watch(()=>JSON.stringify([drawer.value,draft.value.id,draft.value.price,draft.value.specs?.map((s:any)=>[s.suffix,s.units]),draft.value.shops,draft.value.ruleId,draft.value.packaging]),(_,__,cleanup)=>{
   const d=draft.value
-  quotes.value=[];estimateError.value='';estimating.value=false
-  if(!drawer.value||!writable.value||!d.ruleId||!d.price||!d.shops?.length||!d.specs?.length)return
+  supplies.value=[];quotes.value=[];estimateError.value='';estimating.value=false
+  if(!drawer.value||!writable.value||!d.ruleId||d.price==null||!d.specs?.length)return
   estimating.value=true
   let active=true
   const timer=setTimeout(async()=>{
     try{
-      const value=await api<any>('/api/selection/flow/estimate',{method:'POST',body:JSON.stringify({price:d.price,specs:d.specs.map(specPayload),shops:d.shops,plan:{ruleId:d.ruleId,packaging:d.packaging||0}})})
-      if(active)quotes.value=value.lines
+      const value=await api<any>('/api/selection/flow/estimate',{method:'POST',body:JSON.stringify({price:d.price,specs:d.specs.map(specPayload),shops:d.shops,plan:{ruleId:d.ruleId,packaging:0}})})
+      if(active){quotes.value=value.lines;supplies.value=value.supply||[]}
     }catch(e){if(active)estimateError.value=(e as Error).message}finally{if(active)estimating.value=false}
   },220)
   cleanup(()=>{active=false;clearTimeout(timer)})
@@ -608,8 +669,8 @@ async function save(action:string){
     const specs=draft.value.specs.map(specPayload)
     const shops=draft.value.shops
     const photos=draft.value.photos?.map((x:any)=>({id:x.id,purpose:x.purpose}))
-    const plan=draft.value.ruleId?{ruleId:draft.value.ruleId,packaging:draft.value.packaging||0,overrides:(draft.value.overrides||[]).filter((x:any)=>shops?.includes(x.shopId)&&specs.some((s:any)=>s.suffix===x.suffix))}:null
-    if(action==='SUBMIT'&&(!plan||estimateError.value||!prices.value.length||estimating.value))return ElMessage.warning('请先完成并核对店铺 SKU 定价')
+    const plan=draft.value.ruleId?{ruleId:draft.value.ruleId,packaging:0,overrides:(draft.value.overrides||[]).filter((x:any)=>(x.shopId===0||shops?.includes(x.shopId))&&specs.some((s:any)=>s.suffix===x.suffix))}:null
+    if(action==='SUBMIT'&&(!shops?.length||!plan||estimateError.value||!prices.value.length||estimating.value))return ElMessage.warning('请核对规格供货价并选择上架店铺')
     const body=JSON.stringify({plan,revision,title,englishTitle,categoryId,specification,price,notes,action,specs,shops,photos,packing:draft.value.packing})
     if(props.mobileEntry){
       const result=await api<any>('/api/selection/mobile',{method:'POST',body:JSON.stringify({url:draft.value.url,draft:JSON.parse(body)})})
@@ -629,7 +690,7 @@ async function save(action:string){
 .flow h3{margin-top:0}
 .price-row{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;border-top:1px solid #cddbea;padding:10px 0}
 .price-row .el-input-number{width:120px}
-.dimensions{grid-column:1/-1;display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;border-bottom:1px solid #dae3ee}
+.dimensions{grid-column:1/-1;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:8px;border-bottom:1px solid #dae3ee}
 .phone-selection .editor{max-height:none;overflow:visible;padding:12px;border:0;border-radius:12px}
 .phone-selection .variants{grid-template-columns:repeat(2,minmax(0,1fr))}
 .phone-selection .edit-actions{bottom:56px;justify-content:center}
@@ -645,8 +706,8 @@ a{color:var(--el-color-primary);text-decoration:none;font-size:13px}
 .en{color:var(--el-text-color-secondary);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .el-pagination{margin-top:16px;justify-content:flex-end}
 .template-bar{display:flex;gap:10px;flex-wrap:wrap;align-items:center;padding:14px;background:#f2f6fa;border-radius:8px;margin-bottom:18px}
-.measurements{display:grid;grid-template-columns:repeat(auto-fit,minmax(145px,1fr));gap:10px}
-.variants{display:grid;grid-template-columns:1fr 1fr 1fr auto;gap:12px;align-items:center}
+.variants>*{min-width:0}.phone-selection .dimensions{grid-template-columns:1fr 1fr}@media(max-width:900px){.dimensions{grid-template-columns:1fr 1fr}}
+.variants{display:grid;grid-template-columns:1fr 1fr 1fr .85fr 1.2fr auto;gap:8px;align-items:center}
 .paste-zone{width:100%;padding:16px 6px;background:white;border:1px dashed #91a6bc;border-radius:6px;cursor:pointer;color:#465d73}
 .paste-zone:focus{outline:2px solid var(--el-color-primary);background:var(--el-color-primary-light-9)}
 .review-grid{display:grid;gap:0 14px;grid-template-columns:repeat(auto-fit,minmax(185px,1fr))}
