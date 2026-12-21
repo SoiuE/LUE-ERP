@@ -25,15 +25,22 @@ public class PricingController {
         this.goods=goods;
     }
 
-    public record Rule(String name,BigDecimal margin,BigDecimal fee,BigDecimal fixed,String rounding,Long previous){}
+    public record Rule(String name,BigDecimal targetProfit,BigDecimal discount,BigDecimal fixed,String rounding,Long previous){}
     public record Quote(long ruleId,Long warehouseId,Long shopId,String suffix,BigDecimal packaging,
-                        BigDecimal declared,BigDecimal approved,String note,BigDecimal expectedGoods,boolean save){}
+                        BigDecimal declared,BigDecimal approved,String note,BigDecimal expectedGoods,boolean save,BigDecimal targetProfit,BigDecimal discount){}
 
     private static BigDecimal number(BigDecimal value,int scale,boolean positive){
         if(value==null||value.signum()<(positive?1:0)||value.stripTrailingZeros().scale()>scale||
                 value.compareTo(BigDecimal.TEN.pow(10))>=0)
             throw new IllegalArgumentException("请核对金额和比例，报价需大于零，金额最多保留 "+scale+" 位小数");
         return value;
+    }
+
+    private static void validatePricing(BigDecimal target,BigDecimal discount){
+        if(target==null||target.signum()<0)throw new IllegalArgumentException("请填写非负的每件目标利润（元）");
+        number(target,4,false);
+        if(discount==null||discount.signum()<=0||discount.compareTo(HUNDRED)>0||discount.stripTrailingZeros().scale()>4)
+            throw new IllegalArgumentException("活动折扣须大于 0 且不超过 100，最多四位小数，七折填 70");
     }
 
     @PostMapping("/rules") @Transactional
@@ -43,17 +50,16 @@ public class PricingController {
         String name=Objects.toString(input.name(),"").trim();
         if(name.isBlank()||name.length()>60||!Set.of("CENT","TENTH","NEAREST").contains(Objects.toString(input.rounding(),"")))
             throw new IllegalArgumentException("请填写模板名和舍入方式");
-        if(number(input.margin(),4,false).add(number(input.fee(),4,false)).compareTo(HUNDRED)>=0)
-            throw new IllegalArgumentException("目标利润率与平台费率之和必须小于 100%");
+        validatePricing(input.targetProfit(),input.discount());
         number(input.fixed(),4,false);
         var prior=db.queryForList("SELECT id,version_no FROM pricing_rules WHERE name=? ORDER BY version_no DESC LIMIT 1 FOR UPDATE",name);
         if(!Objects.equals(input.previous(),prior.isEmpty()?null:prior.get(0).get("id")))
             throw new IllegalArgumentException("存在同名模板或版本已更新，请重开后选最新版本");
         int version=prior.isEmpty()?1:((Number)prior.get(0).get("version_no")).intValue()+1;
         db.update("""
-            INSERT INTO pricing_rules(name,version_no,margin,fee,fixed_cost,rounding,created_by)
-            VALUES(?,?,?,?,?,?,?)
-            """,name,version,input.margin(),input.fee(),input.fixed(),input.rounding(),user.id());
+            INSERT INTO pricing_rules(name,version_no,margin,fee,target_profit,discount_pct,fixed_cost,rounding,created_by)
+            VALUES(?,?,0,0,?,?,?,?,?)
+            """,name,version,input.targetProfit(),input.discount(),input.fixed(),input.rounding(),user.id());
         return ApiResponse.ok(db.queryForObject("SELECT LAST_INSERT_ID()",Long.class));
     }
 
@@ -83,13 +89,13 @@ public class PricingController {
             JOIN selection_candidates c ON c.id=s.candidate_id WHERE c.id=? ORDER BY s.position_no
             """,id):List.of();
         var rules=db.queryForList("""
-            SELECT r.id,r.name,r.version_no versionNo,r.margin,r.fee,r.fixed_cost fixedCost,r.rounding
+            SELECT r.id,r.name,r.version_no versionNo,r.target_profit targetProfit,r.discount_pct discount,r.fixed_cost fixedCost,r.rounding
             FROM pricing_rules r WHERE NOT EXISTS(SELECT 1 FROM pricing_rules n WHERE n.name=r.name AND n.version_no>r.version_no)
             ORDER BY r.name
             """);
         var history=db.queryForList("""
             SELECT q.id,q.suffix,q.goods_cost goodsCost,q.packaging,q.suggested,q.declared,q.approved,q.profit,
-                   q.margin_pct marginPct,q.note,q.created_at createdAt,r.name,r.version_no versionNo,r.fee,r.margin,
+                   q.target_profit targetProfit,q.discount_pct discount,q.activity_price activityPrice,q.margin_pct marginPct,q.note,q.created_at createdAt,r.name,r.version_no versionNo,r.fee,r.margin,
                    r.fixed_cost fixedCost,r.rounding,w.warehouse_name warehouseName,u.display_name operator,
                    IF(?,s.shop_name,NULL) shopName,q.shop_id IS NOT NULL scoped
             FROM pricing_records q JOIN pricing_rules r ON r.id=q.rule_id JOIN users u ON u.id=q.created_by
@@ -130,25 +136,29 @@ public class PricingController {
         var r=rules.get(0);
         if(!db.queryForList("SELECT id FROM pricing_rules WHERE name=? AND version_no>? FOR UPDATE",r.get("name"),r.get("version_no")).isEmpty())
             throw new IllegalArgumentException("规则已有新版本，请重新打开");
-        BigDecimal margin=(BigDecimal)r.get("margin"),fee=(BigDecimal)r.get("fee");
+        if(r.get("discount_pct")==null)throw new IllegalArgumentException("旧模板须先新增固定利润版本");
+        BigDecimal target=input.targetProfit(),discount=input.discount();
+        validatePricing(target,discount);
         BigDecimal cost=base.add(pack).add((BigDecimal)r.get("fixed_cost"));
         String rounding=r.get("rounding").toString();
-        BigDecimal suggested=cost.movePointRight(2).divide(HUNDRED.subtract(margin).subtract(fee),
+        BigDecimal suggested=cost.add(target).movePointRight(2).divide(discount,
             "TENTH".equals(rounding)?1:2,"NEAREST".equals(rounding)?RoundingMode.HALF_UP:RoundingMode.CEILING);
         if(input.declared()!=null)number(input.declared(),2,true);
         if(input.approved()!=null)number(input.approved(),2,true);
         BigDecimal price=input.approved()!=null?input.approved():input.declared()!=null?input.declared():suggested;
         if(price.signum()==0)throw new IllegalArgumentException("舍入后价格为零，请选择向上取整");
-        BigDecimal profit=price.subtract(price.multiply(fee).movePointLeft(2)).subtract(cost);
-        BigDecimal rate=profit.movePointRight(2).divide(price,4,RoundingMode.HALF_UP);
+        BigDecimal activityPrice=price.multiply(discount).movePointLeft(2);
+        BigDecimal profit=activityPrice.subtract(cost);
+        boolean below=profit.compareTo(target)<0;
+        BigDecimal rate=profit.movePointRight(2).divide(activityPrice,4,RoundingMode.HALF_UP);
         profit=profit.setScale(4,RoundingMode.HALF_UP);
         String note=Objects.toString(input.note(),"").trim();
         if(note.length()>500)throw new IllegalArgumentException("备注最多500字");
         if(input.save())db.update("""
             INSERT INTO pricing_records(subject_type,subject_id,suffix,warehouse_id,shop_id,rule_id,goods_cost,packaging,
-              suggested,declared,approved,profit,margin_pct,note,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+              suggested,declared,approved,profit,margin_pct,note,created_by,target_profit,discount_pct,activity_price) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,type,id,suffix,xp?null:input.warehouseId(),input.shopId(),input.ruleId(),base,pack,suggested,
-                input.declared(),input.approved(),profit,rate,note,user.id());
-        return ApiResponse.ok(Map.of("suggested",suggested,"price",price,"profit",profit,"marginPct",rate,"cost",cost));
+                input.declared(),input.approved(),profit,rate,note,user.id(),target,discount,activityPrice);
+        return ApiResponse.ok(Map.of("suggested",suggested,"price",price,"profit",profit,"marginPct",rate,"cost",cost,"activityPrice",activityPrice,"below",below));
     }
 }

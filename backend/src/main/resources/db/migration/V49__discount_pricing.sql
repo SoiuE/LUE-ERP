@@ -1,0 +1,9 @@
+ALTER TABLE pricing_rules
+ ADD target_profit DECIMAL(14,4),
+ ADD discount_pct DECIMAL(7,4);
+ALTER TABLE pricing_records
+ ADD target_profit DECIMAL(14,4),
+ ADD discount_pct DECIMAL(7,4),
+ ADD activity_price DECIMAL(28,8),
+ MODIFY suggested DECIMAL(26,2),
+ MODIFY margin_pct DECIMAL(38,4);
