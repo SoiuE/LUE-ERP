@@ -113,6 +113,12 @@ class WarehouseGoodsAcceptanceTest {
         long category=((Number)controller.category(Map.of("code","SA","name","Sales"),admin,request).data().get("id")).longValue();
         long id=((Number)controller.createGoods(Map.of("categoryId",category,"requestKey",UUID.randomUUID().toString(),
                 "goodsName","sample","unit","roll"),admin,request).data().get("id")).longValue();
+        var labelCode=db.queryForObject("SELECT goods_code FROM warehouse_goods WHERE id=?",String.class,id);
+        var labels=List.of(new WarehouseGoodsController.PrintedLabel(id,labelCode,labelCode));
+        assertThrows(AccessDeniedException.class,()->controller.confirmLabels(labels,denied));
+        assertThrows(IllegalArgumentException.class,()->controller.confirmLabels(List.of(new WarehouseGoodsController.PrintedLabel(id,labelCode,"wrong")),admin));
+        assertEquals(1,controller.confirmLabels(labels,admin).data());
+        assertNotNull(items(controller.goods(1,20,labelCode,null,admin).data(),"items").get(0).get("printedAt"));
         var a=new SalesSpecController.Shop(1,"a");
         var b=new SalesSpecController.Shop(2,"B");
         var input=new SalesSpecController.Input("2Rolls",BigDecimal.valueOf(2),List.of(a,b),"JIT");
@@ -658,7 +664,7 @@ class WarehouseGoodsAcceptanceTest {
                 assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM image_asset_links WHERE object_type='WAREHOUSE_GOODS' AND object_id=? AND is_primary=TRUE",Integer.class,result.get("goodsId")));
                 assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_balances WHERE warehouse_goods_id=?",Integer.class,result.get("goodsId")));
             }
-            assertEquals(1L,desk.list("XPQ","PENDING_BIN",1,admin).data().get("total"));
+            assertEquals(1L,desk.list("XPQ","PENDING_BIN","desc",1,admin).data().get("total"));
         });
     }
 
@@ -801,8 +807,8 @@ class WarehouseGoodsAcceptanceTest {
             assertEquals(result.get(0).get("code"),result.get(1).get("code"));
             assertEquals("无效链接",result.get(2).get("state"));
             desk.add(batch,admin);
-            assertEquals(2L,desk.list("","",1,admin).data().get("total"));
-            var row=items(desk.list("1234567","DRAFT",1,admin).data(),"items").get(0);
+            assertEquals(2L,desk.list("","","desc",1,admin).data().get("total"));
+            var row=items(desk.list("1234567","DRAFT","desc",1,admin).data(),"items").get(0);
             long id=((Number)row.get("id")).longValue();
             var cat=db.queryForObject("SELECT id FROM goods_categories WHERE code='TZ'",Long.class);
             db.update("INSERT INTO image_assets(source_type,object_key,created_by) VALUES('UPLOAD','test40',1)");
@@ -819,9 +825,13 @@ class WarehouseGoodsAcceptanceTest {
             assertEquals(1,items(saved,"photos").size());
             assertEquals(0,new BigDecimal("4.50").compareTo((BigDecimal)items(saved,"specs").get(1).get("cost")));
             assertThrows(IllegalArgumentException.class,()->desk.save(id,submit,admin));
-            assertEquals(1L,desk.list(row.get("code").toString(),"READY",1,admin).data().get("total"));
+            assertEquals(1L,desk.list(row.get("code").toString(),"READY","desc",1,admin).data().get("total"));
             desk.save(id,new SelectionController.Draft(1,null,null,null,null,null,null,"WITHDRAW",null,null,null),admin);
-            assertEquals(2L,desk.list("","DRAFT",1,admin).data().get("total"));
+            assertEquals(2L,desk.list("","DRAFT","desc",1,admin).data().get("total"));
+            assertThrows(IllegalArgumentException.class,()->desk.deleteDraft(id,1,admin));
+            desk.deleteDraft(id,2,admin);
+            assertEquals(1L,desk.list("","DRAFT","asc",1,admin).data().get("total"));
+            assertEquals(1,db.queryForObject("SELECT COUNT(*) FROM image_assets WHERE id=?",Integer.class,asset));
             assertEquals(before,db.queryForObject("SELECT COUNT(*) FROM goods_code_issues",Long.class));
         });
     }

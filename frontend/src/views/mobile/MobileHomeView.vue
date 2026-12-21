@@ -2,6 +2,7 @@
   <div>
     <div class="mobile-page-title"><h1>仓库任务工作台</h1><p>按收货、上架、拣货、交接和盘点进入作业</p></div>
     <van-notice-bar v-if="summary.openExceptions" left-icon="warning-o" :text="`当前有 ${summary.openExceptions} 条待处理异常`" />
+    <van-button v-if="canPurchase" type="primary" block round @click="go('/mobile/new-purchase')">＋ 新建货品采购单</van-button>
     <div class="mobile-task-list">
       <button class="mobile-task-card" :class="{disabled:!canReceive}" @click="go('/mobile/goods-tasks?task=receipt')"><span class="task-order">01</span><span class="task-copy"><strong>待收货</strong><small>{{ canReceive?'勾选货品分批收货，或按采购单全部收货':'当前账号没有采购收货权限' }}</small></span><b v-if="canReceive" class="task-count">{{ summary.pendingReceipt }}</b><span v-else class="task-lock">受限</span></button>
       <button class="mobile-task-card" :class="{disabled:!canPutaway}" @click="go('/mobile/goods-tasks?task=putaway')"><span class="task-order">02</span><span class="task-copy"><strong>待上架</strong><small>{{ canPutaway?'从待上架位分配到正式库位':'当前账号没有上架权限' }}</small></span><b class="task-count">{{ summary.pendingPutaway }}</b></button>

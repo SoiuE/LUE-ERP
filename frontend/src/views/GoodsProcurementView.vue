@@ -1,5 +1,11 @@
 <template>
   <div class="page-stack">
+    <div v-if="mobileCreate" class="mobile-page-title">
+      <h1>新建货品采购单</h1>
+      <p v-if="createdNo">已创建 {{createdNo}}，可在电脑端按单号查看。</p>
+      <van-button block type="primary" @click="createVisible=true">{{createdNo?'继续新建':'填写采购单'}}</van-button>
+    </div>
+    <template v-else>
     <div class="page-heading"><div><div class="eyebrow">GOODS PROCUREMENT</div><h1>货品采购与库存作业</h1><p>采购确认、分批实收、待上架、上架与同仓移库</p></div><el-tooltip :content="canPurchase?'新建货品采购单':'当前账号没有货品采购写权限'"><span><el-button type="primary" :disabled="!canPurchase" @click="createVisible=true">新建货品采购单</el-button></span></el-tooltip></div>
     <el-card shadow="never">
       <el-tabs v-model="tab" @tab-change="changeTab">
@@ -11,7 +17,8 @@
       <el-table v-else-if="tab==='stock'" :data="filteredRows" v-loading="loading" stripe><el-table-column prop="warehouseCode" label="仓库"/><el-table-column label="参考图" width="76"><template #default="{row}"><ProductReferenceImage :reference="goodsImages.get(row.goodsId)" :label="row.goodsCode" /></template></el-table-column><el-table-column prop="goodsCode" label="货品"/><el-table-column prop="goodsName" label="名称"/><el-table-column label="具体位置" min-width="300"><template #default="{row}"><LocationDisplay :location="row"/></template></el-table-column><el-table-column prop="locationTypeName" label="类型"/><el-table-column prop="availableQty" label="可拣数量"/><el-table-column prop="pendingPutawayQty" label="待上架"/><el-table-column prop="averageUnitCost" label="均价（人民币）"/></el-table>
       <el-table v-else :data="filteredRows" v-loading="loading" stripe><el-table-column prop="createdAt" label="时间"><template #default="{row}">{{ formatChinaDateTime(row.createdAt) }}</template></el-table-column><el-table-column prop="documentId" label="单据 ID"/><el-table-column prop="flowType" label="类型"/><el-table-column label="参考图" width="76"><template #default="{row}"><ProductReferenceImage :reference="goodsImages.get(row.goodsId)" :label="row.goodsCode" /></template></el-table-column><el-table-column prop="goodsCode" label="货品"/><el-table-column label="具体位置" min-width="300"><template #default="{row}"><LocationDisplay :location="row"/></template></el-table-column><el-table-column prop="abnormalDelta" label="异常变化"/><el-table-column prop="availableDelta" label="可拣变化"/><el-table-column prop="pendingPutawayDelta" label="待上架变化"/><el-table-column prop="unitCostSnapshot" label="成本快照"/><el-table-column prop="operatorId" label="操作人 ID"/></el-table>
     </el-card>
-    <el-dialog v-model="createVisible" title="新建货品采购单" width="min(1150px,96vw)"><el-form label-position="top"><el-form-item label="供应商"><el-select v-model="createForm.supplierId" filterable clearable :disabled="supplierLocked||saving" placeholder="手动选择，或由已绑定来源带入"><el-option v-for="x in lookups.suppliers" :key="x.id" :label="x.supplierName" :value="x.id"/></el-select></el-form-item><el-form-item label="采购目标仓库"><el-select v-model="createForm.warehouseId"><el-option v-for="x in lookups.warehouses" :key="x.id" :label="x.warehouseName" :value="x.id"/></el-select></el-form-item><el-form-item label="预计到货"><el-date-picker v-model="createForm.expectedArrivalDate" type="date" value-format="YYYY-MM-DD"/></el-form-item><el-form-item label="快递单号"><el-input v-model="createForm.trackingNo"/></el-form-item><el-form-item label="供应商订单号"><el-input v-model="createForm.orderNo"/></el-form-item></el-form>
+    </template>
+    <el-dialog :fullscreen="mobileCreate" :close-on-click-modal="false" :show-close="!saving" :close-on-press-escape="!saving" v-model="createVisible" title="新建货品采购单" width="min(1150px,96vw)"><el-form label-position="top"><el-form-item label="供应商"><el-select v-model="createForm.supplierId" filterable clearable :disabled="supplierLocked||saving" placeholder="手动选择，或由已绑定来源带入"><el-option v-for="x in lookups.suppliers" :key="x.id" :label="x.supplierName" :value="x.id"/></el-select></el-form-item><el-form-item label="采购目标仓库"><el-select v-model="createForm.warehouseId"><el-option v-for="x in lookups.warehouses" :key="x.id" :label="x.warehouseName" :value="x.id"/></el-select></el-form-item><el-form-item label="预计到货"><el-date-picker v-model="createForm.expectedArrivalDate" type="date" value-format="YYYY-MM-DD"/></el-form-item><el-form-item label="快递单号"><el-input v-model="createForm.trackingNo"/></el-form-item><el-form-item label="供应商订单号"><el-input v-model="createForm.orderNo"/></el-form-item></el-form>
       <div class="cost-fields">
         <label>整单运费（元）<el-input-number v-model="createForm.freight" :min="0" :precision="4" :controls="false"/></label>
         <label>其他入库费用（元）<el-input-number v-model="createForm.extra" :min="0" :precision="4" :controls="false"/></label>
@@ -22,7 +29,24 @@
       </div>
       <p v-if="hasFees">下单单价不含上述费用。确认时按确认量重新分摊，首次入账后锁定确认量。费用创建后不可修改。</p>
       <p v-if="supplierLocked">供应商随已绑定来源锁定。如需更换，请先清除对应来源或另建采购单。</p>
-      <el-table :data="createForm.items"><el-table-column label="仓库货品" min-width="280"><template #default="{row}"><el-select v-model="row.goodsId" filterable @change="suggest(row)"><el-option v-for="x in lookups.goods" :key="x.id" :label="`${x.goodsCode} · ${x.goodsName}`" :value="x.id" style="height:64px"><div class="goods-option"><ProductReferenceImage :reference="goodsImages.get(x.id)" :label="x.goodsCode"/><span>{{ x.goodsCode }} · {{ x.goodsName }}<small>{{ x.specification||'无规格' }} · {{ x.unit||'—' }}</small></span></div></el-option></el-select></template></el-table-column>
+      <div v-if="mobileCreate">
+        <section v-for="(row,$index) in createForm.items" :key="$index" class="phone-line">
+          <strong>货品 {{$index+1}}</strong>
+          <el-select v-model="row.goodsId" filterable @change="suggest(row)"><el-option v-for="x in lookups.goods" :key="x.id" :label="`${x.goodsCode} · ${x.goodsName}`" :value="x.id" style="height:64px"><div class="goods-option"><ProductReferenceImage :reference="goodsImages.get(x.id)" :label="x.goodsCode"/><span>{{ x.goodsCode }} · {{ x.goodsName }}<small>{{ x.specification||'无规格' }} · {{ x.unit||'—' }}</small></span></div></el-option></el-select>
+          <div v-if="canSource"><el-button link type="primary" :disabled="!row.goodsId||saving" @click="openSources(row)">{{row.sourceId?xp(row.sourceId)+' · 更换':'选来源 / 查历史价'}}</el-button>
+          <template v-if="row.sourceId">
+            <el-button link :disabled="saving" @click="suggest(row)">清除</el-button>
+            <div>{{row.sourceSpec}} · ¥{{row.sourceQuote}} / {{row.sourceUnit}}</div>
+            <small v-if="Number(row.suggestedPrice)!==Number(row.sourceQuote)">下单价已调整，保留原报价</small>
+          </template></div>
+          <label>数量 <el-input-number v-model="row.quantity" :min="0.0001" :precision="4"/></label>
+          <label>下单单价（元） <el-input-number v-model="row.suggestedPrice" :min="0" :precision="4"/></label>
+          <label v-if="hasFees&&createForm.basis==='WEIGHT'">单份重量（g） <el-input-number v-model="row.weightG" :min="0.001" :max="1000000" :precision="3"/></label>
+          <span v-if="hasFees">预计分摊 ¥{{estimatedShares[$index]??'待补齐'}}</span>
+          <el-button link type="danger" @click="createForm.items.splice($index,1)">删除本行</el-button>
+        </section>
+      </div>
+      <el-table v-else :data="createForm.items"><el-table-column label="仓库货品" min-width="280"><template #default="{row}"><el-select v-model="row.goodsId" filterable @change="suggest(row)"><el-option v-for="x in lookups.goods" :key="x.id" :label="`${x.goodsCode} · ${x.goodsName}`" :value="x.id" style="height:64px"><div class="goods-option"><ProductReferenceImage :reference="goodsImages.get(x.id)" :label="x.goodsCode"/><span>{{ x.goodsCode }} · {{ x.goodsName }}<small>{{ x.specification||'无规格' }} · {{ x.unit||'—' }}</small></span></div></el-option></el-select></template></el-table-column>
       <el-table-column v-if="canSource" label="采购来源 / 原报价" min-width="230">
         <template #default="{row}">
           <el-button link type="primary" :disabled="!row.goodsId||saving" @click="openSources(row)">{{row.sourceId?xp(row.sourceId)+' · 更换':'选来源 / 查历史价'}}</el-button>
@@ -162,7 +186,7 @@ import { useWarehouseRefresh } from '../utils/warehouseUpdates'
 
 const root='/api/goods-procurement'
 const statusText=(value?:string)=>({DRAFT:'待确认',CONFIRMED:'已确认待收货',PARTIALLY_RECEIVED:'部分收货',RECEIVED:'已全部收货',CLOSED:'已关闭'} as Record<string,string>)[value||'']||value||'—'
-const props=defineProps<{user?:AuthUser}>()
+const props=defineProps<{user?:AuthUser;mobileCreate?:boolean}>()
 const canPurchase=computed(()=>props.user?.permissions.includes('warehouse.goods.purchase')===true)
 const canQuality=computed(()=>props.user?.permissions.includes('warehouse.exceptions.process')===true)
 const qualityBins=ref<any[]>([]),returnedBatches=ref<any[]>([])
@@ -195,7 +219,8 @@ const lookups=reactive<any>({suppliers:[],goods:[],warehouses:[]})
 const goodsImages=useProductReferences('WAREHOUSE_GOODS')
 const filterWarehouse=ref<number>(),filterGoods=ref<number>()
 const receivableItems=computed(()=>detail.value?.items?.filter((x:any)=>Number(x.confirmedQty)>Number(x.receivedQty))||[])
-const createVisible=ref(false),detailVisible=ref(false),confirmVisible=ref(false),receiptVisible=ref(false),actionVisible=ref(false)
+const createdNo=ref('')
+const createVisible=ref(!!props.mobileCreate),detailVisible=ref(false),confirmVisible=ref(false),receiptVisible=ref(false),actionVisible=ref(false)
 const detail=ref<any>(),createForm=reactive<any>({freight:0,extra:0,basis:'VALUE',supplierId:null,warehouseId:null,expectedArrivalDate:'',trackingNo:'',orderNo:'',items:[{goodsId:null,quantity:1,suggestedPrice:0}]})
 const feeLabels:Record<string,string>={VALUE:'按货值',QUANTITY:'按数量',WEIGHT:'按重量'}
 const hasFees=computed(()=>Number(createForm.freight)>0||Number(createForm.extra)>0)
@@ -331,7 +356,7 @@ async function createPurchase(){
       if(!supplier)return ElMessage.warning('请选择供应商')
       try{await ElMessageBox.confirm('请确认所选采购链接均属于供应商「'+supplier.supplierName+'」，且包装数量与货品一致。','核对采购来源',{type:'warning'})}catch{return}
     }
-    const result=await api<any>(`${root}/purchases`,{method:'POST',body:JSON.stringify({...payload,idempotencyKey:key('create',payload)})});committed('create');ElMessage.success(`已创建 ${result.poNo}`);createVisible.value=false;createForm.freight=0;createForm.extra=0;createForm.basis='VALUE';createForm.supplierId=null;createForm.items=[{goodsId:null,quantity:1,suggestedPrice:0}];createForm.orderNo='';createForm.trackingNo='';await load()}catch(e){ElMessage.error(error(e))}finally{saving.value=false}}
+    const result=await api<any>(`${root}/purchases`,{method:'POST',body:JSON.stringify({...payload,idempotencyKey:key('create',payload)})});committed('create');ElMessage.success(`已创建 ${result.poNo}`);createVisible.value=false;createForm.freight=0;createForm.extra=0;createForm.basis='VALUE';createForm.supplierId=null;createForm.items=[{goodsId:null,quantity:1,suggestedPrice:0}];createForm.orderNo='';createForm.trackingNo='';createdNo.value=result.poNo;if(props.mobileCreate){createForm.expectedArrivalDate='';return}await load()}catch(e){ElMessage.error(error(e))}finally{saving.value=false}}
 async function confirmPurchase(){saving.value=true;try{const items=detail.value.items.map((x:any)=>({itemId:x.id,confirmedQty:x.confirmInput,reason:x.reason}));await ElMessageBox.confirm(`${detail.value.poNo}\n${items.map((x:any)=>`${detail.value.items.find((line:any)=>line.id===x.itemId)?.goodsCode}：${x.confirmedQty}`).join('\n')}\n确认只更新采购确认数量，不增加库存。`,'确认采购数量');await api(`${root}/purchases/${detail.value.id}/confirm`,{method:'POST',body:JSON.stringify({idempotencyKey:key(`confirm-${detail.value.id}`,items),items})});committed(`confirm-${detail.value.id}`);ElMessage.success('已确认');confirmVisible.value=false;await load()}catch(e){if(e!=='cancel')ElMessage.error(error(e))}finally{saving.value=false}}
 async function receive(all=false){
   if(saving.value)return
@@ -364,9 +389,11 @@ async function receive(all=false){
 }
 function openAction(type:'putaway'|'move'){actionType.value=type;action.targetLocationId=null;putawayLocations.value=[];actionVisible.value=true;if(type==='putaway')void loadPutawayLocations()}
 async function submitAction(){if(saving.value)return;if(!action.warehouseId||!action.goodsId||!action.sourceLocationId||!action.targetLocationId)return ElMessage.warning('请选择仓库、货品、来源位和目标位');if(actionType.value==='putaway'&&!putawayLocations.value.some((x:any)=>x.id===action.targetLocationId))return ElMessage.warning('请选择本货品已绑定位或符合条件的空闲位');saving.value=true;try{const warehouse=lookups.warehouses.find((x:any)=>x.id===action.warehouseId);const goods=lookups.goods.find((x:any)=>x.id===action.goodsId);const source=actionLocations.value.find((x:any)=>x.id===action.sourceLocationId);const target=(actionType.value==='putaway'?putawayLocations.value:actionLocations.value).find((x:any)=>x.id===action.targetLocationId);const binds=actionType.value==='putaway'&&Number(target?.assignmentCount)===0;await ElMessageBox.confirm(`仓库：${warehouse?.warehouseName||'—'}\n货品：${goods?.goodsCode||'—'}\n来源位：${locationLabel(source)}\n目标位：${locationLabel(target)}${binds?'（完成上架时绑定本货品）':''}\n数量：${action.quantity}\n同仓作业保持仓库总量不变。`,'提交库存作业');const result=await api<any>(`${root}/${actionType.value==='putaway'?'putaway':'moves'}`,{method:'POST',body:JSON.stringify({...action,idempotencyKey:key(actionType.value,action)})});committed(actionType.value);ElMessage.success(`已生成作业单 #${result.documentId}${result.bindingCreated?'；空闲位已同步绑定本货品':''}`);actionVisible.value=false;await load()}catch(e){if(e!=='cancel'&&e!=='close')ElMessage.error(error(e))}finally{saving.value=false}}
-onMounted(async()=>{try{Object.assign(lookups,await api<any>(`${root}/lookups`));void goodsImages.load(lookups.goods.map((item:any)=>item.id));await load()}catch(e){ElMessage.error(error(e))}})
+onMounted(async()=>{try{Object.assign(lookups,await api<any>(`${root}/lookups`));void goodsImages.load(lookups.goods.map((item:any)=>item.id));if(!props.mobileCreate)await load()}catch(e){ElMessage.error(error(e))}})
 </script>
 <style scoped>
+.phone-line{display:grid;gap:14px;padding:16px 12px;background:#f4f7fb;border-radius:12px;margin:12px 0;grid-template-columns:minmax(0,1fr)}
+.phone-line label{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px}
 .cost-fields{display:flex;align-items:center;gap:18px;flex-wrap:wrap;background:#f1f6fb;padding:16px;margin:12px 0;border-radius:8px}
 .cost-fields label{display:grid;gap:6px}.cost-fields strong{margin-left:auto;color:#165e91}
 .receipt-toolbar,.receipt-footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:16px 0}

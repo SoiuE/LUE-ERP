@@ -18,10 +18,15 @@
       <el-input v-model="q" clearable maxlength="300" style="max-width:400px" placeholder="XP 编号、货品编码、商品 ID、标题、品类或负责人" @clear="search" @keyup.enter="search"/>
       <el-button @click="search">查询</el-button>
     </div>
-    <el-table :data="rows" v-loading="loading" empty-text="暂无符合条件的选品" stripe max-height="calc(100vh - 310px)">
-      <el-table-column label="选品编号" width="138" fixed><template #default="{row}">
+    <div class="workspace" :class="{split:drawer}">
+    <div style="min-width:0">
+    <el-table scrollbar-always-on @sort-change="changeSort" :data="rows" v-loading="loading" empty-text="暂无符合条件的选品" stripe max-height="calc(100vh - 310px)">
+      <el-table-column label="选品编号" prop="code" sortable="custom" width="152" fixed><template #default="{row}">
         <el-button link type="primary" @click="open(row)">{{row.code}}</el-button>
       </template></el-table-column>
+      <el-table-column v-if="user?.permissions.includes('menu.images')" label="采购参考图" width="112">
+        <template #default="{row}"><button v-if="row.reference" class="picture" @click="preview=row.reference"><ImageAssetPicture :asset="row.reference" thumbnail/></button><span v-else>—</span></template>
+      </el-table-column>
       <el-table-column label="商品 / 来源" min-width="235"><template #default="{row}">
         <strong>{{row.title||'待补充标题'}}</strong><div class="en">{{row.englishTitle}}</div>
         <a :href="row.url" target="_blank" rel="noopener noreferrer">{{source(row)}} ↗</a>
@@ -39,8 +44,9 @@
         <el-tag :type="row.status==='READY'?'warning':'info'">{{row.status==='READY'?'待审核':row.status==='APPROVED'?'已建档':'草稿'}}</el-tag>
       </template></el-table-column>
       <el-table-column label="更新日期" width="128"><template #default="{row}">{{row.updatedAt?.slice(0,10)}}</template></el-table-column>
-      <el-table-column label="操作" width="85" fixed="right"><template #default="{row}">
+      <el-table-column label="操作" width="116" :fixed="drawer?false:'right'"><template #default="{row}">
         <el-button link type="primary" @click="open(row)">{{edit&&row.status==='DRAFT'?'编辑':canReview&&row.status==='READY'?'审核':'查看'}}</el-button>
+        <el-button v-if="edit&&row.status==='DRAFT'" link type="danger" :disabled="busy" @click="removeDraft(row)">删除</el-button>
       </template></el-table-column>
     </el-table>
     <el-pagination layout="total, prev, pager, next" :current-page="page" :total="total" :page-size="30" @current-change="load"/>
@@ -61,7 +67,9 @@
       <template #footer><el-button @click="importing=false">关闭</el-button>
         <el-button type="primary" :loading="busy" :disabled="!links.trim()" @click="add">查重并录入</el-button></template>
     </el-dialog>
-    <el-drawer v-model="drawer" size="min(850px,96vw)" :before-close="beforeClose" :title="draft.code+' · 选品资料'" :close-on-click-modal="false">
+    </div>
+    <aside v-if="drawer" class="editor">
+      <h3>{{draft.code}} · 选品资料</h3>
       <a v-if="draft.url" :href="draft.url" target="_blank" rel="noopener noreferrer">打开采购来源 · {{source(draft)}} ↗</a>
       <p v-if="draft.status==='READY'&&(!draft.specs?.length||draft.shops?.length===0)" class="hint">待审资料缺少规格或店铺，请先撤回补齐。</p>
       <el-alert v-if="Number(draft.sourceOnly)" type="success" :closable="false" :title="draft.goodsCode+' · 已追加采购来源，目标店铺和规格仅作选品记录'"/>
@@ -126,7 +134,7 @@
             <div v-if="spec.units && draft.packing?.weightG" class="hint">约 {{multiply(spec.units,draft.packing.weightG)}} g</div></div></el-form-item>
           <el-button link type="danger" @click="draft.specs.splice(i,1)">移除</el-button>
         </div>
-        <el-button v-if="writable" :disabled="draft.specs?.length>=100" @click="draft.specs.push({suffix:'',units:1})">＋ 添加销售规格</el-button>
+        <el-button v-if="writable" :disabled="draft.specs?.length>=100" @click="addSpec()">＋ 添加销售规格</el-button>
         <p class="hint">采购成本按采购单价 × 消耗量计算，不含运费和平台费用。后缀限英文字母及数字。</p>
         <el-form-item v-if="draft.options" label="目标店铺">
           <el-select v-model="draft.shops" multiple filterable placeholder="选择一个或多个店铺">
@@ -198,10 +206,10 @@
             </el-form-item>
           </div>
         </el-form>
-        <p v-if="!linkExisting" class="hint">将新建 1 个货品、{{draft.specs.length}} 个内部 SKU、{{draft.specs.length*review.shops.length}} 条店铺映射。首张成图作为货品主图。无空闲同名日常主位时转待分配。不会入库或发布。</p>
+        <p v-if="!linkExisting" class="hint">将新建 1 个货品、{{draft.specs.length}} 个内部 SKU、{{draft.specs.length*review.shops.length}} 条店铺映射。首张采购参考图作为货品和 SKU 主图，无参考图时使用首张成图。无空闲同名日常主位时转待分配。不会入库或发布。</p>
       </template>
-      <template #footer>
-        <el-button :disabled="busy" @click="drawer=false">关闭</el-button>
+      <div class="edit-actions">
+        <el-button :disabled="busy" @click="closeEditor">关闭</el-button>
         <template v-if="edit && draft.status==='DRAFT'">
           <el-button :disabled="busy" @click="save('SAVE')">保存草稿</el-button>
           <el-button type="primary" :disabled="!draft.options" :loading="busy" @click="save('SUBMIT')">保存并提交待审</el-button>
@@ -212,8 +220,17 @@
           <el-button v-if="linkExisting" type="primary" :loading="busy" :disabled="!selected" @click="addSource">通过并追加来源</el-button>
           <el-button v-else type="primary" :loading="busy" :disabled="!review.unit||!review.warehouseId||!review.mode||!review.shops.length||!draft.specs.length||review.shops.some((s:any)=>!s.prefix)" @click="decide('APPROVE')">通过并建档</el-button>
         </template>
+      </div>
+    </aside>
+    </div>
+    <el-dialog v-model="unsaved" title="选品资料尚未保存" width="min(470px,95vw)">
+      {{draft.code}} 有修改。关闭此提示可继续编辑。
+      <template #footer>
+        <el-button @click="unsaved=false">关闭</el-button>
+        <el-button @click="resumeEdit('SAVE')">保存草稿</el-button>
+        <el-button type="primary" :disabled="!draft.options" @click="resumeEdit('SUBMIT')">保存并提交审核</el-button>
       </template>
-    </el-drawer>
+    </el-dialog>
     <SalesSpecs ref="sales"/>
     <el-dialog :model-value="!!preview" title="查看素材" append-to-body width="min(900px,95vw)" @close="preview=null">
       <ImageAssetPicture v-if="preview" :asset="preview" style="height:68vh"/>
@@ -285,7 +302,7 @@ async function load(n=1){
   const seq=++request
   loading.value=true
   try{
-    const res=await api<any>('/api/selection?'+new URLSearchParams({page:String(n),q:q.value,status:status.value}))
+    const res=await api<any>('/api/selection?'+new URLSearchParams({sort:sort.value,page:String(n),q:q.value,status:status.value}))
     if(seq!==request)return
     if(n>1&&!res.items.length){await load(1);return}
     page.value=n;rows.value=res.items;total.value=res.total;categories.value=res.categories
@@ -298,7 +315,35 @@ function locate(code:string){importing.value=false;q.value=code;status.value='';
 const kinds=[{key:'REFERENCE',label:'采购参考图'},{key:'FINAL',label:'处理后成图'}]
 const preview=ref<any>()
 const writable=computed(()=>edit.value&&draft.value.status==='DRAFT')
-function beforeClose(done:()=>void){if(!busy.value)done()}
+const sort=ref('desc'),unsaved=ref(false)
+let initial='',pending:any
+function changeSort({order}:{order:string}){sort.value=order==='ascending'?'asc':'desc';search()}
+function addSpec(){
+  let n=1
+  while(draft.value.specs.some((x:any)=>x.suffix?.toLowerCase()===(n===1?'1roll':n+'rolls')))n++
+  draft.value.specs.push({suffix:n===1?'1Roll':n+'Rolls',units:n})
+}
+function guard(next?:any){
+  if(!drawer.value||!writable.value||initial===JSON.stringify(draft.value))return false
+  pending=next
+  unsaved.value=true
+  return true
+}
+function closeEditor(){if(!guard())drawer.value=false}
+async function resumeEdit(action:string){
+  unsaved.value=false
+  await save(action)
+  if(!drawer.value&&pending)await open(pending)
+}
+async function removeDraft(row:any){
+  try{
+    await ElMessageBox.confirm('永久删除 '+row.code+' 及其规格、审核记录和关联？图片库原图保留。此操作无法撤销。','彻底删除草稿',{type:'warning',confirmButtonText:'永久删除'})
+    busy.value=true
+    await api('/api/selection/'+row.id+'/delete-draft?revision='+row.revision,{method:'POST'})
+    if(draft.value.id===row.id)drawer.value=false
+    await load(page.value)
+  }catch(e){if(e instanceof Error)ElMessage.error(e.message)}finally{busy.value=false}
+}
 const measures=[{key:'lengthCm',label:'长（cm）'},{key:'widthCm',label:'宽（cm）'},{key:'heightCm',label:'高（cm）'},{key:'weightG',label:'单份重量（g）'}]
 function multiply(units:number,factor:number){
   if(units>=1e14||!Number.isFinite(units))return '—'
@@ -349,13 +394,14 @@ function cost(price:number,units:number){
   return raw.slice(0,-4)+'.'+raw.slice(-4).replace(/0{1,2}$/,'').padEnd(2,'0')
 }
 async function open(row:any){
-  if(busy.value)return
+  if(busy.value||(drawer.value&&row.id===draft.value.id)||guard(row))return
   busy.value=true
   try{
     const detail=await api<any>('/api/selection/'+row.id)
     if(detail.revision!==row.revision){await load(page.value);return ElMessage.warning('资料已更新，请重新打开')}
     linkExisting.value=false;keyword.value="";selected.value=null;matches.value=[]
     draft.value={...row,...detail,packing:detail.packing||{}}
+    initial=JSON.stringify(draft.value)
     void loadTemplates()
     review.value={reason:'',unit:detail.packing?.unit||'',mode:'',warehouseId:detail.warehouses?.length===1?detail.warehouses[0].id:null,
       shops:(detail.options||[]).filter((s:any)=>detail.shops.includes(s.id)).map((s:any)=>({...s,fixed:!!s.prefix}))}
@@ -428,6 +474,11 @@ async function save(action:string){
 }
 </script>
 <style scoped>
+.workspace.split{display:grid;grid-template-columns:minmax(280px,1fr) minmax(0,1.45fr);gap:16px}
+.editor{padding:0 16px;background:white;border-left:1px solid #dce4ef;max-height:calc(100vh - 215px);overflow:auto}
+.edit-actions{position:sticky;bottom:0;background:white;z-index:5;padding:12px 0;border-top:1px solid #ddd;display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end}
+.workspace .el-pagination{overflow:auto;justify-content:flex-start}
+@media(max-width:900px){.workspace.split{display:block}.split>div:first-child{max-height:27vh;overflow:auto}.editor{max-height:58vh}.editor .variants{grid-template-columns:1fr 1fr}}
 a{color:var(--el-color-primary);text-decoration:none;font-size:13px}
 .en{color:var(--el-text-color-secondary);font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .el-pagination{margin-top:16px;justify-content:flex-end}

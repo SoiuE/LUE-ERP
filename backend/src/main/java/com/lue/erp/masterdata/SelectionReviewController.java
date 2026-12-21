@@ -139,21 +139,25 @@ public class SelectionReviewController {
                 "referencePurchasePrice",row.get("purchase_price"),"note",row.get("notes")),user,request).data();
         long good=((Number)created.get("id")).longValue();
         String code=created.get("goodsCode").toString();
+        var skuIds=new ArrayList<Object>();
         for(var spec:specs){
-            sales.generate(good,new SalesSpecController.Input((String)spec.get("suffix"),(BigDecimal)spec.get("units"),
-                    input.shops(),input.mode()),user,request);
+            var generated=sales.generate(good,new SalesSpecController.Input((String)spec.get("suffix"),(BigDecimal)spec.get("units"),
+                    input.shops(),input.mode()),user,request).data();
+            skuIds.add(generated.get("skuId"));
         }
         boolean main=false;
         Set<Object> linked=new HashSet<>();
         for(var photo:db.queryForList("""
             SELECT asset_id,purpose FROM selection_images WHERE candidate_id=?
-            ORDER BY (purpose='FINAL') DESC,position_no
+            ORDER BY (purpose='REFERENCE') DESC,position_no
             """,id)){
             if(!linked.add(photo.get("asset_id")))continue;
-            boolean finished="FINAL".equals(photo.get("purpose"));
             images.link(Map.of("assetId",photo.get("asset_id"),"objectType","WAREHOUSE_GOODS","objectId",good,
-                    "purpose",finished?"MAIN_IMAGE":"PRODUCT_PHOTO","isPrimary",finished&&!main),user,request);
-            main|=finished;
+                    "purpose",!main?"MAIN_IMAGE":"PRODUCT_PHOTO","isPrimary",!main),user,request);
+            if(!main)for(Object sku:skuIds)
+                images.link(Map.of("assetId",photo.get("asset_id"),"objectType","SKU","objectId",sku,
+                        "purpose","MAIN_IMAGE","isPrimary",true),user,request);
+            main=true;
         }
         boolean assigned=assign(input.warehouseId(),good,code,user,request);
         return Map.of("status","APPROVED","goodsId",good,"goodsCode",code,"assigned",assigned);

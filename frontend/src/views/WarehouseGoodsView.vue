@@ -3,15 +3,23 @@
     <WarehouseDetail ref="inspector"/>
     <div class="management-head"><div><div class="eyebrow">PRODUCT DATA <span>/</span> WAREHOUSE GOODS</div><h1>仓库货品</h1><p>维护实际采购、存放和拣货的货品主档。此页面不会调整现有 SKU 库存。</p></div><div v-if="canManage"><SalesSpecs ref="sales"/><LegacyCodePreview :items="items" :categories="categories"/><GoodsCategories :items="categories" @changed="refreshCategories"/><el-button type="primary" @click="openCreate">＋ 新增货品</el-button></div></div>
     <div class="master-toolbar"><el-input v-model="q" clearable placeholder="搜索编码、名称、规格或条码" style="max-width:360px" @keyup.enter="search"/><el-select v-model="status" clearable placeholder="全部状态" @change="search"><el-option label="启用" value="ACTIVE"/><el-option label="停用" value="INACTIVE"/></el-select><el-button @click="search">查询</el-button></div>
+    <div v-if="canManage" class="master-toolbar">
+      <el-checkbox :model-value="!!items.length&&items.every(x=>chosen.has(x.id))" @change="togglePage">本页全选</el-checkbox>
+      <el-button :loading="collecting" @click="allMatching">全选查询结果</el-button>
+      <el-button type="primary" :disabled="!chosen.size||collecting" @click="labels">打印条码（{{chosen.size}}）</el-button>
+      <el-button link @click="chosen.clear()">清空选择</el-button>
+    </div>
     <WarehouseTable name="items" :user-id="props.user?.id" :data="items" :loading="loading" empty="暂无仓库货品"
-      identity="货品编码" :columns="['主图', '货品编码', '品类', '货品名称', '规格', '条码', '单位', '默认供应商', '参考采购价（人民币）', '状态', ...(canViewLocations ? ['库位'] : []), ...(canViewImages ? ['图片'] : []), ...(canManage ? ['操作'] : [])]" :total="total" :page="page" @paginate="paginate"
+      identity="货品编码" :columns="['主图', '货品编码', '品类', '货品名称', '规格', '单位', '默认供应商', '参考采购价（人民币）', '状态', ...(canViewLocations ? ['库位'] : []), ...(canViewImages ? ['图片'] : []), ...(canManage ? ['操作'] : [])]" :total="total" :page="page" @paginate="paginate"
       v-slot="{ shown, width, pin }">
+      <el-table-column v-if="canManage" label="标签" width="105">
+        <template #default="{row}"><el-checkbox :model-value="chosen.has(row.id)" @change="toggle(row)">{{row.printedAt?'已打印':'未打印'}}</el-checkbox></template>
+      </el-table-column>
       <el-table-column v-if="shown('主图')" label="主图" :width="width('主图', 80)"><template #default="s"><ProductReferenceImage :reference="goodsImages.get(s.row.id)" :label="s.row.goodsCode" /></template></el-table-column>
       <el-table-column v-if="shown('货品编码')" :fixed="pin ? 'left' : false" prop="goodsCode" label="货品编码" :min-width="width('货品编码', 140)"><template #default="{row}"><el-button link type="primary" @click="inspectGoods(row)">{{ row.goodsCode }}</el-button></template></el-table-column>
       <el-table-column v-if="shown('品类')" label="品类" :min-width="width('品类',110)"><template #default="{row}">{{row.categoryName||'未归类'}}</template></el-table-column>
       <el-table-column v-if="shown('货品名称')" prop="goodsName" label="货品名称" :min-width="width('货品名称', 180)"/>
       <el-table-column v-if="shown('规格')" prop="specification" label="规格" :min-width="width('规格', 140)"/>
-      <el-table-column v-if="shown('条码')" prop="barcode" label="条码" :min-width="width('条码', 130)"/>
       <el-table-column v-if="shown('单位')" prop="unit" label="单位" :width="width('单位', 85)"/>
       <el-table-column v-if="shown('默认供应商')" prop="supplierName" label="默认供应商" :min-width="width('默认供应商', 130)"/>
       <el-table-column v-if="shown('参考采购价（人民币）')" prop="referencePurchasePrice" label="参考采购价（人民币）" :width="width('参考采购价（人民币）', 170)"><template #default="s">{{ Number(s.row.referencePurchasePrice||0).toFixed(4) }}</template></el-table-column>
@@ -26,7 +34,7 @@
         <el-option v-for="c in categories.filter(c=>c.enabled)" :key="c.id" :value="c.id" :label="c.code+' · '+c.name"/>
       </el-select>
       <small v-if="selectedCategory">保存后生成 {{selectedCategory.code}}-{{String(selectedCategory.nextNumber).padStart(4,'0')}} 起的首个可用编号</small>
-    </el-form-item><el-form-item v-else label="货品编码" required><el-input v-model="form.goodsCode" :disabled="!!categoryId" maxlength="100"/></el-form-item></el-col><el-col :span="12"><el-form-item label="货品名称" required><el-input v-model="form.goodsName" maxlength="255"/></el-form-item></el-col><el-col :span="12"><el-form-item label="规格"><el-input v-model="form.specification" maxlength="255"/></el-form-item></el-col><el-col :span="12"><el-form-item label="条码"><el-input v-model="form.barcode" maxlength="100"/></el-form-item></el-col><el-col :span="12"><el-form-item label="单位" required><el-input v-model="form.unit" maxlength="32" placeholder="个、套、米等"/></el-form-item></el-col><el-col :span="12"><el-form-item label="默认供应商"><el-select v-model="form.defaultSupplierId" clearable filterable style="width:100%"><el-option v-for="s in suppliers" :key="s.id" :label="`${s.supplierName} · ${s.supplierCode}`" :value="s.id"/></el-select></el-form-item></el-col><el-col :span="12"><el-form-item label="参考采购价（人民币）"><el-input-number v-model="form.referencePurchasePrice" :min="0" :precision="4" :step="0.01" style="width:100%"/></el-form-item></el-col><el-col :span="12"><el-form-item label="状态"><el-select v-model="form.status" style="width:100%"><el-option label="启用" value="ACTIVE"/><el-option label="停用" value="INACTIVE"/></el-select></el-form-item></el-col><el-col :span="24"><el-form-item label="备注"><el-input v-model="form.note" type="textarea" maxlength="1000"/></el-form-item></el-col></el-row></el-form><template #footer><el-button @click="visible=false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存</el-button></template></el-dialog>
+    </el-form-item><el-form-item v-else label="货品编码" required><el-input v-model="form.goodsCode" :disabled="!!categoryId" maxlength="100"/></el-form-item></el-col><el-col :span="12"><el-form-item label="货品名称" required><el-input v-model="form.goodsName" maxlength="255"/></el-form-item></el-col><el-col :span="12"><el-form-item label="规格"><el-input v-model="form.specification" maxlength="255"/></el-form-item></el-col><el-col :span="12"><el-form-item label="条码"><el-input v-model="form.barcode" placeholder="留空使用货品编码" maxlength="100"/></el-form-item></el-col><el-col :span="12"><el-form-item label="单位" required><el-input v-model="form.unit" maxlength="32" placeholder="个、套、米等"/></el-form-item></el-col><el-col :span="12"><el-form-item label="默认供应商"><el-select v-model="form.defaultSupplierId" clearable filterable style="width:100%"><el-option v-for="s in suppliers" :key="s.id" :label="`${s.supplierName} · ${s.supplierCode}`" :value="s.id"/></el-select></el-form-item></el-col><el-col :span="12"><el-form-item label="参考采购价（人民币）"><el-input-number v-model="form.referencePurchasePrice" :min="0" :precision="4" :step="0.01" style="width:100%"/></el-form-item></el-col><el-col :span="12"><el-form-item label="状态"><el-select v-model="form.status" style="width:100%"><el-option label="启用" value="ACTIVE"/><el-option label="停用" value="INACTIVE"/></el-select></el-form-item></el-col><el-col :span="24"><el-form-item label="备注"><el-input v-model="form.note" type="textarea" maxlength="1000"/></el-form-item></el-col></el-row></el-form><template #footer><el-button @click="visible=false">取消</el-button><el-button type="primary" :loading="saving" @click="save">保存</el-button></template></el-dialog>
   </section>
 </template>
 <script setup lang="ts">
@@ -63,7 +71,60 @@ async function loadCategories(){
   catch(e){ElMessage.error(e instanceof Error?e.message:'品类读取失败')}
 }
 function refreshCategories(){void loadCategories();void load()}
-type Item={id:number;categoryId?:number;categoryName?:string;generation?:number;displayCode?:string;goodsCode:string;goodsName:string;specification?:string;barcode?:string;unit:string;defaultSupplierId?:number;supplierName?:string;referencePurchasePrice:number;status:string;note?:string}
+import JsBarcode from 'jsbarcode'
+const chosen=reactive(new Map<number,Item>())
+const collecting=ref(false)
+function toggle(row:Item){if(chosen.has(row.id))chosen.delete(row.id);else chosen.set(row.id,row)}
+function togglePage(on:any){for(const row of items.value)if(on)chosen.set(row.id,row);else chosen.delete(row.id)}
+async function allMatching(){
+  collecting.value=true
+  try{
+    const params=new URLSearchParams({pageSize:'100',q:q.value.trim(),status:status.value||''})
+    const batch=new Map<number,Item>()
+    for(let n=1;n<=10;n++){
+      params.set('page',String(n))
+      const res=await api<{items:Item[],total:number}>('/api/warehouse-goods?'+params)
+      if(res.total>1000)throw Error('每批最多 1000 种货品，请缩小查询范围')
+      res.items.forEach(x=>batch.set(x.id,x))
+      if(n*100>=res.total){
+        if(batch.size!==res.total)throw Error('列表有变化，请重新选择')
+        chosen.clear()
+        batch.forEach(x=>chosen.set(x.id,x))
+        return
+      }
+    }
+  }catch(e){ElMessage.error((e as Error).message)}finally{collecting.value=false}
+}
+async function labels(){
+  const rows=[...chosen.values()]
+  if(rows.length>1000)return ElMessage.warning('每批最多 1000 种货品')
+  const doc=document.implementation.createHTMLDocument('仓库货品条码')
+  const style=doc.createElement('style')
+  style.textContent='@page{size:60mm 40mm;margin:0}body{margin:0}section{width:60mm;height:39mm;box-sizing:border-box;padding:3mm;text-align:center;font:12px sans-serif;overflow:hidden;break-inside:avoid}section+section{break-before:page}svg{display:block;width:100%;height:23mm}div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}'
+  doc.head.append(style)
+  for(const x of rows){
+    const section=doc.createElement('section'),name=doc.createElement('div')
+    name.textContent=x.goodsCode+' · '+x.goodsName
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg')
+    try{JsBarcode(svg,x.barcode||x.goodsCode,{format:'CODE128',width:2,height:66,fontSize:18})}
+    catch{return ElMessage.error(x.goodsCode+' 的条码无法编码为 CODE128，请核对')}
+    section.append(name,svg)
+    doc.body.append(section)
+  }
+  const link=document.createElement('a')
+  link.href=URL.createObjectURL(new Blob(['<!doctype html><meta charset="utf-8">',doc.documentElement.outerHTML],{type:'text/html;charset=utf-8'}))
+  link.download='货品条码-'+Date.now()+'.html'
+  link.click()
+  setTimeout(()=>URL.revokeObjectURL(link.href),60000)
+  try{
+    await ElMessageBox.confirm('已生成 '+rows.length+' 张标签。打开下载的 HTML 文件，按 Ctrl+P 打印（60×40 mm）。请核对实物，全部成功后再确认。','确认本批打印结果',{confirmButtonText:'全部打印成功',cancelButtonText:'暂不标记',closeOnClickModal:false})
+    await api('/api/warehouse-goods/confirm-labels',{method:'POST',body:JSON.stringify(rows.map(({id,goodsCode,barcode})=>({id,goodsCode,barcode:barcode||goodsCode})))})
+    chosen.clear()
+    await load()
+    ElMessage.success('已记录打印成功')
+  }catch(e){if(e instanceof Error)ElMessage.error(e.message)}
+}
+type Item={id:number;printedAt?:string;categoryId?:number;categoryName?:string;generation?:number;displayCode?:string;goodsCode:string;goodsName:string;specification?:string;barcode?:string;unit:string;defaultSupplierId?:number;supplierName?:string;referencePurchasePrice:number;status:string;note?:string}
 const items=ref<Item[]>([]),suppliers=ref<{id:number;supplierCode:string;supplierName:string}[]>([]),q=ref(''),status=ref(''),page=ref(1),pageSize=ref(20),total=ref(0),loading=ref(false),visible=ref(false),saving=ref(false),editingId=ref<number>()
 const imageGoods=ref<Item>(),imageVisible=computed({get:()=>!!imageGoods.value,set:value=>{if(!value)imageGoods.value=undefined}})
 const blank=()=>({goodsCode:'',goodsName:'',specification:'',barcode:'',unit:'个',defaultSupplierId:undefined as number|undefined,referencePurchasePrice:0,status:'ACTIVE',note:''});const form=reactive(blank())

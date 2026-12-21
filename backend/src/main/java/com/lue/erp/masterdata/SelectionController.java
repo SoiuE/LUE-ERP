@@ -28,7 +28,7 @@ public class SelectionController {
     private static final String XP="CONCAT('XP-',LPAD(c.id,GREATEST(6,LENGTH(c.id)),'0'))";
     @GetMapping @Transactional(readOnly=true)
     public ApiResponse<Map<String,Object>> list(@RequestParam(defaultValue="") String q,
-            @RequestParam(defaultValue="") String status,@RequestParam(defaultValue="1") int page,
+            @RequestParam(defaultValue="") String status,@RequestParam(defaultValue="desc") String sort,@RequestParam(defaultValue="1") int page,
             @AuthenticationPrincipal AuthUser user){
         auth.requirePermission(user.id(),"selection.view");
         if(page<1||q.length()>300||!Set.of("","DRAFT","READY","APPROVED","PENDING_BIN").contains(status))throw new IllegalArgumentException("查询条件无效");
@@ -38,7 +38,19 @@ public class SelectionController {
         long total=db.queryForObject("SELECT COUNT(*)"+from,Long.class,status,status,status,q.trim());
         var items=db.queryForList("SELECT "+XP+" code,c.id,c.title,c.english_title englishTitle,c.source_url url,c.source_key sourceKey,"+
             "c.category_id categoryId,g.name category,c.specification,c.purchase_price price,c.notes,c.status,IF(c.source_only,1,0) sourceOnly,wg.goods_code goodsCode,w.warehouse_name warehouseName,IF("+pending+",1,0) pendingBin,c.revision,(SELECT COUNT(*) FROM selection_specs sp WHERE sp.candidate_id=c.id) specCount,u.display_name owner,c.updated_at updatedAt"+
-            from+" ORDER BY c.id DESC LIMIT 30 OFFSET ?",status,status,status,q.trim(),(page-1L)*30);
+            from+" ORDER BY c.id "+("asc".equals(sort)?"ASC":"DESC")+" LIMIT 30 OFFSET ?",status,status,status,q.trim(),(page-1L)*30);
+        if(auth.hasPermission(user.id(),"menu.images")&&!items.isEmpty()){
+            var byId=new HashMap<Long,Map<String,Object>>();
+            for(var item:items)byId.put(((Number)item.get("id")).longValue(),item);
+            String marks=String.join(",",Collections.nCopies(items.size(),"?"));
+            for(var photo:db.queryForList("""
+                SELECT i.candidate_id,a.id,a.source_type sourceType,a.external_url externalUrl,a.status
+                FROM selection_images i JOIN image_assets a ON a.id=i.asset_id
+                WHERE i.purpose='REFERENCE' AND i.candidate_id IN (
+                """+marks+") ORDER BY i.position_no",byId.keySet().toArray())){
+                byId.get(((Number)photo.remove("candidate_id")).longValue()).putIfAbsent("reference",photo);
+            }
+        }
         return ApiResponse.ok(Map.of("items",items,"total",total,"categories",db.queryForList(
             "SELECT id,code,name FROM goods_categories WHERE enabled=TRUE ORDER BY code")));
     }
@@ -93,6 +105,17 @@ public class SelectionController {
     private String code(String key){return db.queryForObject("SELECT "+XP+" FROM selection_candidates c WHERE source_key=? FOR UPDATE",String.class,key);}
 
     public record Spec(String suffix,BigDecimal units){}
+    @PostMapping("/{id}/delete-draft") @Transactional
+    public ApiResponse<Long> deleteDraft(@PathVariable long id,@RequestParam long revision,@AuthenticationPrincipal AuthUser user){
+        edit(user);
+        if(db.queryForList("SELECT id FROM selection_candidates WHERE id=? AND revision=? AND status='DRAFT' AND goods_id IS NULL FOR UPDATE",id,revision).isEmpty())
+            throw new IllegalArgumentException("只能删除未被更改的草稿，请刷新列表");
+        for(String table:List.of("selection_images","selection_specs","selection_shops","selection_reviews"))
+            db.update("DELETE FROM "+table+" WHERE candidate_id=?",id);
+        db.update("DELETE FROM selection_candidates WHERE id=?",id);
+        return ApiResponse.ok(id);
+    }
+
     public record Photo(Long id,String purpose){}
     public record Draft(long revision,String title,String englishTitle,Long categoryId,String specification,BigDecimal price,String notes,String action,
                         List<Spec> specs,List<Long> shops,List<Photo> photos,Packing packing){

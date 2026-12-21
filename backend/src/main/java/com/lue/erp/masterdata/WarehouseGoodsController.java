@@ -210,8 +210,22 @@ public class WarehouseGoodsController {
         if(status!=null&&!status.isBlank()){where+=" AND g.status=?";args.add(status);}
         Long total=db.queryForObject("SELECT COUNT(*) FROM warehouse_goods g"+where,Long.class,args.toArray());
         args.add(s);args.add((p-1)*s);
-        List<Map<String,Object>> items=db.queryForList("SELECT g.id,g.goods_code goodsCode,c.name categoryName,c.code categoryCode,i.category_id categoryId,i.display_code displayCode,i.generation,g.goods_name goodsName,g.specification,g.barcode,g.unit,g.default_supplier_id defaultSupplierId,s.supplier_name supplierName,g.reference_purchase_price referencePurchasePrice,g.status,g.note,g.created_at createdAt,g.updated_at updatedAt FROM warehouse_goods g LEFT JOIN goods_code_issues i ON i.goods_id=g.id LEFT JOIN goods_categories c ON c.id=i.category_id LEFT JOIN suppliers s ON s.id=g.default_supplier_id"+where+" ORDER BY g.goods_code LIMIT ? OFFSET ?",args.toArray());
+        List<Map<String,Object>> items=db.queryForList("SELECT g.id,g.goods_code goodsCode,c.name categoryName,c.code categoryCode,i.category_id categoryId,i.display_code displayCode,i.generation,g.goods_name goodsName,g.specification,COALESCE(NULLIF(g.barcode,''),g.goods_code) barcode,g.label_printed_at printedAt,g.unit,g.default_supplier_id defaultSupplierId,s.supplier_name supplierName,g.reference_purchase_price referencePurchasePrice,g.status,g.note,g.created_at createdAt,g.updated_at updatedAt FROM warehouse_goods g LEFT JOIN goods_code_issues i ON i.goods_id=g.id LEFT JOIN goods_categories c ON c.id=i.category_id LEFT JOIN suppliers s ON s.id=g.default_supplier_id"+where+" ORDER BY g.goods_code LIMIT ? OFFSET ?",args.toArray());
         return ApiResponse.ok(Map.of("items",items,"total",Objects.requireNonNullElse(total,0L),"page",p,"pageSize",s));
+    }
+
+    public record PrintedLabel(long id,String goodsCode,String barcode){}
+    @PostMapping("/api/warehouse-goods/confirm-labels") @Transactional
+    public ApiResponse<Integer> confirmLabels(@RequestBody List<PrintedLabel> labels,@AuthenticationPrincipal AuthUser user){
+        manageGoods(user);
+        if(labels.isEmpty()||labels.size()>1000)throw new IllegalArgumentException("每批限 1 至 1000 个货品");
+        for(var row:labels.stream().sorted(Comparator.comparingLong(PrintedLabel::id)).toList()){
+            var current=db.queryForList("SELECT goods_code,COALESCE(NULLIF(barcode,''),goods_code) barcode FROM warehouse_goods WHERE id=? AND is_deleted=FALSE FOR UPDATE",row.id());
+            if(current.isEmpty()||!row.goodsCode().equals(current.get(0).get("goods_code"))||!row.barcode().equals(current.get(0).get("barcode")))
+                throw new IllegalArgumentException("货品或条码已变化，请刷新后重新打印");
+            db.update("UPDATE warehouse_goods SET label_printed_at=CURRENT_TIMESTAMP WHERE id=?",row.id());
+        }
+        return ApiResponse.ok(labels.size());
     }
 
     @GetMapping("/api/warehouse-goods/lookups")
@@ -247,7 +261,7 @@ public class WarehouseGoodsController {
         BigDecimal price=nonNegative(b.getOrDefault("referencePurchasePrice",BigDecimal.ZERO),"参考采购价");
         Long supplier=optionalLong(b.get("defaultSupplierId")); if(supplier!=null) requireSupplier(supplier);
         String spec=text(b.get("specification")),barcode=text(b.get("barcode")),note=text(b.get("note")); String status=status(b.get("status"));
-        db.update("INSERT INTO warehouse_goods(goods_code,goods_name,specification,barcode,unit,default_supplier_id,reference_purchase_price,status,note,created_by) VALUES (?,?,?,?,?,?,?,?,?,?)",code,name,spec,barcode,unit,supplier,price,status,note,u.id());
+        db.update("INSERT INTO warehouse_goods(goods_code,goods_name,specification,barcode,unit,default_supplier_id,reference_purchase_price,status,note,created_by) VALUES (?,?,?,?,?,?,?,?,?,?)",code,name,spec,barcode==null||barcode.isBlank()?code:barcode,unit,supplier,price,status,note,u.id());
         long id=lastId();
         if(issue!=null) db.update("""
             INSERT INTO goods_code_issues(goods_id,category_id,serial_no,display_code,request_key)
@@ -269,7 +283,9 @@ public class WarehouseGoodsController {
         if(!unit.equals(before.get("unit"))&&!db.queryForList("SELECT id FROM sku_composition_items WHERE warehouse_goods_id=? LIMIT 1 FOR SHARE",id).isEmpty())throw new IllegalArgumentException("该货品已被组成清单引用，不能修改单位；请新建货品以保留历史用量口径");
         BigDecimal price=nonNegative(b.getOrDefault("referencePurchasePrice",BigDecimal.ZERO),"参考采购价");
         Long supplier=optionalLong(b.get("defaultSupplierId")); if(supplier!=null)requireSupplier(supplier);
-        db.update("UPDATE warehouse_goods SET goods_code=?,goods_name=?,specification=?,barcode=?,unit=?,default_supplier_id=?,reference_purchase_price=?,status=?,note=? WHERE id=? AND is_deleted=FALSE",code,name,text(b.get("specification")),text(b.get("barcode")),unit,supplier,price,status(b.get("status")),text(b.get("note")),id);
+        String label=text(b.get("barcode"));
+        if(label==null||label.isBlank())label=code;
+        db.update("UPDATE warehouse_goods SET label_printed_at=IF(BINARY goods_code=BINARY ? AND BINARY COALESCE(NULLIF(barcode,''),goods_code)=BINARY ?,label_printed_at,NULL),goods_code=?,goods_name=?,specification=?,barcode=?,unit=?,default_supplier_id=?,reference_purchase_price=?,status=?,note=? WHERE id=? AND is_deleted=FALSE",code,label,code,name,text(b.get("specification")),label,unit,supplier,price,status(b.get("status")),text(b.get("note")),id);
         audit(u,req,"warehouse_goods.update","warehouse_goods",id,Map.of("before",before,"after",b)); return ApiResponse.ok(Map.of("updated",true));
     }
 
