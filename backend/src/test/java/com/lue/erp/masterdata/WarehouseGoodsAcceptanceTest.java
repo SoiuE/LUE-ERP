@@ -378,11 +378,10 @@ class WarehouseGoodsAcceptanceTest {
             db.update("UPDATE warehouse_goods_location_balances SET available_qty=0 WHERE location_id=?",ids.get(0));
             db.update("UPDATE warehouse_locations SET capacity_qty=10 WHERE id=?",ids.get(0));
             db.update("UPDATE warehouse_goods_costs SET quantity=(SELECT SUM(available_qty+locked_qty+pending_putaway_qty+abnormal_qty) FROM warehouse_goods_location_balances WHERE warehouse_id=1 AND warehouse_goods_id=?),total_cost=quantity*average_unit_cost WHERE warehouse_id=1 AND warehouse_goods_id=?",good,good);
-            long poBH=((Number)proc.create(Map.of("supplierId",supplier,"warehouseId",1,"idempotencyKey","createBH",
+            long poBH=((Number)proc.create(Map.of("supplierId",supplier,"warehouseId",1,"idempotencyKey","createBH","freight",4,"extra",1,"basis","QUANTITY",
                     "items",List.of(Map.of("goodsId",good,"quantity",23,"suggestedPrice",2))),admin).data().get("id")).longValue();
             long itemBH=db.queryForObject("SELECT id FROM purchase_order_items WHERE purchase_order_id=?",Long.class,poBH);
-            db.update("UPDATE purchase_orders SET status='CONFIRMED' WHERE id=?",poBH);
-            db.update("UPDATE purchase_order_items SET confirmed_qty=23 WHERE id=?",itemBH);
+            proc.confirm(poBH,Map.of("idempotencyKey","confirmBH46","items",List.of(Map.of("itemId",itemBH,"confirmedQty",23))),admin);
             assertEquals("PARTIALLY_RECEIVED",proc.receive(poBH,Map.of("warehouseId",1,"itemId",itemBH,"quantity",10,
                 "locationId",ids.get(0),"actualUnitPrice",2,"idempotencyKey","firstBH"),admin).data().get("status"));
             assertTrue(proc.receiptLocations(1,admin).data().toString().contains("BH-TZ-A-01-02"));
@@ -391,6 +390,11 @@ class WarehouseGoodsAcceptanceTest {
             proc.receive(poBH,restBH,admin);
             proc.receive(poBH,restBH,admin);
             assertEquals(23,db.queryForObject("SELECT received_qty FROM purchase_order_items WHERE id=?",Integer.class,itemBH));
+            var chargedLine=items(proc.purchase(poBH,admin).data(),"items").get(0);
+            var charge=(Map<?,?>)chargedLine.get("charge");
+            assertEquals(0,new BigDecimal("5").compareTo((BigDecimal)charge.get("applied")));
+            assertEquals(0,new BigDecimal("51").compareTo((BigDecimal)charge.get("landed")));
+            assertEquals(0,new BigDecimal("51").compareTo(db.queryForObject("SELECT SUM(l.amount) FROM warehouse_goods_cost_layers l JOIN purchase_receipts r ON r.id=l.purchase_receipt_id WHERE r.purchase_order_id=?",BigDecimal.class,poBH)));
             assertEquals(13,db.queryForObject("SELECT available_qty FROM warehouse_goods_location_balances WHERE location_id=?",Integer.class,empty));
             assertEquals("BH-TZ-0017-04",db.queryForObject("SELECT scan_code FROM warehouse_locations WHERE id=?",String.class,empty));
             var start37=new com.lue.erp.warehouse.ExceptionController.Retirement(good,0,"START","end of line");
@@ -655,6 +659,31 @@ class WarehouseGoodsAcceptanceTest {
                 assertEquals(0,db.queryForObject("SELECT COUNT(*) FROM warehouse_goods_location_balances WHERE warehouse_goods_id=?",Integer.class,result.get("goodsId")));
             }
             assertEquals(1L,desk.list("XPQ","PENDING_BIN",1,admin).data().get("total"));
+        });
+    }
+
+    @Test void purchaseFeesUseConfirmedQuantityValueOrWeight(){
+        var tx=new org.springframework.transaction.support.TransactionTemplate(context.getBean(DataSourceTransactionManager.class));
+        tx.executeWithoutResult(status->{
+            status.setRollbackOnly();
+            var proc=new com.lue.erp.warehouse.GoodsProcurementController(db,context.getBean(AuthService.class),new ObjectMapper());
+            long a=goods("freightA"),b=goods("freightB");
+            db.update("INSERT INTO suppliers(supplier_code,supplier_name) VALUES('S46','supplier46')");
+            long supplier=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+            var lines=List.of(Map.of("goodsId",a,"quantity",1,"suggestedPrice",6,"weightG",10),
+                    Map.of("goodsId",b,"quantity",2,"suggestedPrice",1,"weightG",20));
+            for(var basis:List.of("VALUE","QUANTITY","WEIGHT")){
+                long order=((Number)proc.create(Map.of("supplierId",supplier,"warehouseId",1,"items",lines,
+                        "freight",10,"extra",2,"basis",basis,"idempotencyKey","fee46"+basis),admin).data().get("id")).longValue();
+                var saved=items(proc.purchase(order,admin).data(),"items");
+                BigDecimal expected=new BigDecimal(switch(basis){case "VALUE"->"9";case "WEIGHT"->"2.4";default->"4";});
+                assertEquals(0,expected.compareTo((BigDecimal)((Map<?,?>)saved.get(0).get("charge")).get("allocated")));
+                proc.confirm(order,Map.of("idempotencyKey","confirm46"+basis,"items",List.of(
+                        Map.of("itemId",saved.get(0).get("id"),"confirmedQty",1),
+                        Map.of("itemId",saved.get(1).get("id"),"confirmedQty",0))),admin);
+                var confirmed=items(proc.purchase(order,admin).data(),"items");
+                assertEquals(0,new BigDecimal("12").compareTo((BigDecimal)((Map<?,?>)confirmed.get(0).get("charge")).get("allocated")));
+            }
         });
     }
 

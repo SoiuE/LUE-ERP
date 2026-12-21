@@ -122,11 +122,27 @@ public class GoodsProcurementController {
                 """,id))snapshots.put(id(entry,"itemId"),entry);
             for(var line:lines)line.put("source",snapshots.get(id(line,"id")));
         }
+        var fees=db.queryForList("SELECT freight,extra,basis FROM purchase_charges WHERE order_id=?",id);
+        if(!fees.isEmpty()){
+            result.put("charges",fees.get(0));
+            var amounts=db.queryForList("""
+                SELECT l.item_id itemId,l.weight_g weightG,l.allocated,COALESCE(SUM(c.applied),0) applied,
+                       COALESCE(SUM(ROUND(r.received_qty*r.actual_unit_price,4)+c.applied),0) landed
+                FROM purchase_charge_lines l JOIN purchase_order_items i ON i.id=l.item_id
+                LEFT JOIN purchase_receipts r ON r.purchase_order_item_id=i.id
+                LEFT JOIN receipt_charges c ON c.receipt_id=r.id
+                WHERE i.purchase_order_id=? GROUP BY l.item_id,l.weight_g,l.allocated
+                """,id);
+            var byItem=new HashMap<Long,Map<String,Object>>();
+            for(var row:amounts)byItem.put(id(row,"itemId"),row);
+            for(var line:lines)line.put("charge",byItem.get(id(line,"id")));
+        }
         result.put("items",lines);return ApiResponse.ok(result);
     }
 
     private static final String SOURCES="""
         SELECT c.id,c.source_url url,c.title,c.specification,c.purchase_price quote,g.unit,
+               NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.weightG')),'null') weightG,
                ss.supplier_id supplierId,s.supplier_name supplierName,COALESCE(ss.revision,0) bindingRevision,
                IF(ss.supplier_id IS NULL OR (s.status='ACTIVE' AND s.is_deleted=FALSE),1,0) supplierEnabled,
                CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.pieces')),'null') AS UNSIGNED) pieces,
@@ -207,6 +223,63 @@ public class GoodsProcurementController {
             """,item,src.get("id"),src.get("url"),src.get("specification"),src.get("quote"),src.get("unit"),src.get("pieces"),src.get("pieceUnit"));
     }
 
+    private void saveCharges(long order,Map<String,Object> body){
+        BigDecimal freight=body.get("freight")==null?ZERO:qty(body,"freight",false);
+        BigDecimal extra=body.get("extra")==null?ZERO:qty(body,"extra",false);
+        if(freight.add(extra).signum()==0)return;
+        String basis=Objects.toString(body.get("basis"),"VALUE");
+        if(!Set.of("VALUE","QUANTITY","WEIGHT").contains(basis))throw new IllegalArgumentException("分摊方式无效");
+        db.update("INSERT INTO purchase_charges(order_id,freight,extra,basis) VALUES (?,?,?,?)",order,freight,extra,basis);
+        for(var row:lines(body,"items")){
+            BigDecimal weight="WEIGHT".equals(basis)?qty(row,"weightG",true):null;
+            if(weight!=null&&(weight.stripTrailingZeros().scale()>3||weight.compareTo(BigDecimal.valueOf(1000000))>0))
+                throw new IllegalArgumentException("单份重量须为正，最多三位小数且不超过 1000000 克");
+            db.update("""
+                INSERT INTO purchase_charge_lines(item_id,weight_g)
+                SELECT id,? FROM purchase_order_items WHERE purchase_order_id=? AND warehouse_goods_id=?
+                """,weight,order,id(row,"goodsId"));
+        }
+        allocateCharges(order,false);
+    }
+
+    private void allocateCharges(long order,boolean confirmed){
+        var charges=db.queryForList("SELECT freight+extra amount,basis FROM purchase_charges WHERE order_id=? FOR UPDATE",order);
+        if(charges.isEmpty())return;
+        var charge=charges.get(0);
+        var rows=db.queryForList("""
+            SELECT i.id,i.ordered_qty,i.confirmed_qty,i.unit_price,l.weight_g
+            FROM purchase_order_items i JOIN purchase_charge_lines l ON l.item_id=i.id
+            WHERE i.purchase_order_id=? ORDER BY i.id FOR UPDATE
+            """,order);
+        var bases=new ArrayList<BigDecimal>();
+        BigDecimal total=ZERO;
+        for(var row:rows){
+            BigDecimal quantity=dec(row.get(confirmed?"confirmed_qty":"ordered_qty"));
+            BigDecimal factor=switch(charge.get("basis").toString()){
+                case "VALUE" -> dec(row.get("unit_price"));
+                case "WEIGHT" -> dec(row.get("weight_g"));
+                default -> BigDecimal.ONE;
+            };
+            bases.add(quantity.multiply(factor));
+            total=total.add(quantity.multiply(factor));
+        }
+        if(total.signum()<=0)throw new IllegalArgumentException("费用分摊基数为零，请核对数量、下单价及分摊方式");
+        BigDecimal accrued=ZERO,previous=ZERO;
+        for(int n=0;n<rows.size();n++){
+            accrued=accrued.add(bases.get(n));
+            BigDecimal next=dec(charge.get("amount")).multiply(accrued).divide(total,4,RoundingMode.HALF_UP);
+            db.update("UPDATE purchase_charge_lines SET allocated=? WHERE item_id=?",next.subtract(previous),rows.get(n).get("id"));
+            previous=next;
+        }
+    }
+
+    // Cumulative rounding leaves the final installment with exactly the outstanding balance.
+    static BigDecimal installment(BigDecimal allocation,BigDecimal confirmed,BigDecimal received,BigDecimal arriving){
+        if(confirmed.signum()<=0||received.compareTo(confirmed)>=0)return ZERO;
+        return allocation.multiply(received.add(arriving).min(confirmed)).divide(confirmed,4,RoundingMode.HALF_UP)
+                .subtract(allocation.multiply(received).divide(confirmed,4,RoundingMode.HALF_UP));
+    }
+
     @PostMapping("/purchases") @Transactional
     public ApiResponse<Map<String,Object>> create(@RequestBody Map<String,Object> body,@AuthenticationPrincipal AuthUser user) {
         require(user,"warehouse.goods.purchase");
@@ -219,6 +292,7 @@ public class GoodsProcurementController {
         for(Map<String,Object> line:lines){long goods=id(line,"goodsId");ExceptionController.requireTrading(db,goods);if(!seen.add(goods))throw new IllegalArgumentException("同一货品请合并为一行");exists("SELECT COUNT(*) FROM warehouse_goods WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE",goods,"货品不存在或已停用");BigDecimal qty=qty(line,"quantity",true),price=qty(line,"suggestedPrice",false);db.update("INSERT INTO purchase_order_items(purchase_order_id,warehouse_goods_id,ordered_qty,unit_price,total_amount,note) VALUES (?,?,?,?,?,?)",purchaseId,goods,qty,price,qty.multiply(price).setScale(4,RoundingMode.HALF_UP),line.get("note"));
             saveSource(lastId(),goods,supplier,line,user);
         }
+        saveCharges(purchaseId,body);
         Map<String,Object> result=Map.of("id",purchaseId,"poNo",no);finish("CREATE",body,purchaseId,result);return ApiResponse.ok(result);
     }
 
@@ -227,7 +301,12 @@ public class GoodsProcurementController {
         require(user,"warehouse.goods.purchase");Map<String,Object> request=new HashMap<>(body);request.put("_purchaseId",id);Map<String,Object> prior=begin("CONFIRM",request,user);if(prior!=null)return ApiResponse.ok(prior);
         String status=orderStatus(id);if(!Set.of("DRAFT","CONFIRMED","PARTIALLY_RECEIVED").contains(status))throw new IllegalArgumentException("当前采购单不可确认");
         List<Map<String,Object>> rows=lines(body,"items");if(rows.isEmpty())throw new IllegalArgumentException("请填写确认数量");
-        for(Map<String,Object> row:rows){long item=id(row,"itemId");Map<String,Object> old=item(id,item);BigDecimal confirmed=qty(row,"confirmedQty",false);if(confirmed.compareTo(dec(old.get("receivedQty")))<0)throw new IllegalArgumentException("确认量不能小于已收量");if(confirmed.compareTo(dec(old.get("orderedQty")))>0&&blank(row.get("reason")))throw new IllegalArgumentException("超量确认必须填写原因");db.update("UPDATE purchase_order_items SET confirmed_qty=? WHERE id=?",confirmed,item);}
+        boolean locked="PARTIALLY_RECEIVED".equals(status)&&!db.queryForList(
+                "SELECT order_id FROM purchase_charges WHERE order_id=? FOR UPDATE",id).isEmpty();
+        for(Map<String,Object> row:rows){long item=id(row,"itemId");Map<String,Object> old=item(id,item);BigDecimal confirmed=qty(row,"confirmedQty",false);if(locked&&confirmed.compareTo(dec(old.get("confirmedQty")))!=0)
+                throw new IllegalArgumentException("费用已部分入账，不能修改确认数量");
+            if(confirmed.compareTo(dec(old.get("receivedQty")))<0)throw new IllegalArgumentException("确认量不能小于已收量");if(confirmed.compareTo(dec(old.get("orderedQty")))>0&&blank(row.get("reason")))throw new IllegalArgumentException("超量确认必须填写原因");db.update("UPDATE purchase_order_items SET confirmed_qty=? WHERE id=?",confirmed,item);}
+        if(!locked)allocateCharges(id,true);
         db.update("UPDATE purchase_orders SET status=?,confirmed_by=?,confirmed_at=CURRENT_TIMESTAMP WHERE id=?","PARTIALLY_RECEIVED".equals(status)?status:"CONFIRMED",user.id(),id);
         Map<String,Object> result=Map.of("confirmed",true);finish("CONFIRM",request,id,result);return ApiResponse.ok(result);
     }
@@ -381,17 +460,23 @@ public class GoodsProcurementController {
         lockActive(goods);
         lockCost(warehouse,goods);
         Map<String,Object> cost=cost(warehouse,goods);BigDecimal beforeQty=dec(cost.get("quantity")),beforeTotal=dec(cost.get("total_cost"));
-        BigDecimal incoming=amount.multiply(price).setScale(4,RoundingMode.HALF_UP),afterQty=beforeQty.add(amount),afterTotal=beforeTotal.add(incoming),beforeAverage=dec(cost.get("average_unit_cost"));
+        var allocations=db.queryForList("SELECT allocated FROM purchase_charge_lines WHERE item_id=? FOR UPDATE",BigDecimal.class,itemId);
+        BigDecimal fee=allocations.isEmpty()?ZERO:installment(allocations.get(0),dec(item.get("confirmedQty")),dec(item.get("receivedQty")),amount);
+        BigDecimal rawPrice=price;
+        BigDecimal incoming=amount.multiply(rawPrice).setScale(4,RoundingMode.HALF_UP).add(fee);
+        if(fee.signum()>0)price=incoming.divide(amount,6,RoundingMode.HALF_UP);
+        BigDecimal afterQty=beforeQty.add(amount),afterTotal=beforeTotal.add(incoming),beforeAverage=dec(cost.get("average_unit_cost"));
         BigDecimal coveredNegative=BigDecimal.ZERO,variance=BigDecimal.ZERO;
         if(beforeQty.signum()<0){coveredNegative=amount.min(beforeQty.negate());BigDecimal targetTotal=afterQty.signum()>0?afterQty.multiply(price).setScale(4,RoundingMode.HALF_UP):afterQty.multiply(beforeAverage).setScale(4,RoundingMode.HALF_UP);variance=afterTotal.subtract(targetTotal);afterTotal=targetTotal;}
         BigDecimal afterAverage=afterQty.signum()==0?beforeAverage:afterTotal.divide(afterQty,6,RoundingMode.HALF_UP);
-        db.update("INSERT INTO purchase_receipts(receipt_no,purchase_order_id,purchase_order_item_id,warehouse_goods_id,warehouse_id,received_qty,actual_unit_price,over_receipt_reason,receipt_note,received_by) VALUES (?,?,?,?,?,?,?,?,?,?)",no,orderId,itemId,goods,warehouse,amount,price,line.get("overReceiptReason"),note,user.id());long receiptId=lastId();
+        db.update("INSERT INTO purchase_receipts(receipt_no,purchase_order_id,purchase_order_item_id,warehouse_goods_id,warehouse_id,received_qty,actual_unit_price,over_receipt_reason,receipt_note,received_by) VALUES (?,?,?,?,?,?,?,?,?,?)",no,orderId,itemId,goods,warehouse,amount,rawPrice,line.get("overReceiptReason"),note,user.id());long receiptId=lastId();
+        if(!allocations.isEmpty())db.update("INSERT INTO receipt_charges(receipt_id,applied) VALUES (?,?)",receiptId,fee);
         boolean pendingPutaway=good.signum()>0&&checkReceiptLocation(warehouse,location,goods,user,orderId,itemId,receiptId,good);
         if(replacement!=null)db.update("INSERT INTO wrong_delivery_replacements(receipt_id,wrong_id,tracking_no) VALUES(?,?,?)",receiptId,replacement,tracking);
         if(coveredNegative.signum()>0)db.update("INSERT INTO warehouse_goods_negative_cost_variances(purchase_receipt_id,warehouse_id,warehouse_goods_id,covered_negative_qty,variance_amount) VALUES (?,?,?,?,?)",receiptId,warehouse,goods,coveredNegative,variance);
         db.update("INSERT INTO warehouse_goods_cost_layers(warehouse_id,warehouse_goods_id,purchase_receipt_id,quantity,actual_unit_price,amount,average_before,average_after) VALUES (?,?,?,?,?,?,?,?)",warehouse,goods,receiptId,amount,price,incoming,beforeAverage,afterAverage);
         db.update("UPDATE warehouse_goods_costs SET quantity=?,total_cost=?,average_unit_cost=? WHERE warehouse_id=? AND warehouse_goods_id=?",afterQty,afterTotal,afterAverage,warehouse,goods);
-        BigDecimal normalValue=good.multiply(price).setScale(4,RoundingMode.HALF_UP);
+        BigDecimal normalValue=fee.signum()>0?incoming.multiply(good).divide(amount,4,RoundingMode.HALF_UP):good.multiply(price).setScale(4,RoundingMode.HALF_UP);
         if(good.signum()>0){
             long doc=document("RECEIPT",warehouse,goods,receiptId,null,location,good,price,normalValue,user.id());
             change(doc,warehouse,goods,location,"RECEIPT",pendingPutaway?ZERO:good,pendingPutaway?good:ZERO,price,normalValue,user.id());
