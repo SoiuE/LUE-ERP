@@ -607,6 +607,25 @@ class WarehouseGoodsAcceptanceTest {
                     review.source(second,source,admin);
                     assertThrows(IllegalArgumentException.class,()->review.source(second,source,admin));
                     assertEquals(2,items(desk.details(id,admin).data(),"sources").size());
+                    var proc=new com.lue.erp.warehouse.GoodsProcurementController(db,context.getBean(AuthService.class),new ObjectMapper());
+                    assertThrows(AccessDeniedException.class,()->proc.sources(good,denied));
+                    db.update("UPDATE selection_candidates SET packing=JSON_OBJECT('unit','卷','pieces',500,'pieceUnit','贴') WHERE id=?",second);
+                    var options=items(proc.sources(good,admin).data(),"sources");
+                    assertEquals(2,options.size());
+                    assertTrue(options.stream().anyMatch(x->new BigDecimal("0.350000").equals(x.get("perHundred"))));
+                    db.update("INSERT INTO suppliers(supplier_code,supplier_name) VALUES('S44','supplier44')");
+                    long supplier=db.queryForObject("SELECT LAST_INSERT_ID()",Long.class);
+                    var line=Map.of("goodsId",good,"quantity",3,"suggestedPrice","1.60","sourceId",second,"sourceQuote","1.75","sourceUnit","卷");
+                    var order=Map.<String,Object>of("supplierId",supplier,"warehouseId",1,"idempotencyKey","order44","items",List.of(line));
+                    long po=((Number)proc.create(order,admin).data().get("id")).longValue();
+                    assertEquals(po,proc.create(order,admin).data().get("id") instanceof Number num?num.longValue():-1L);
+                    var savedLine=items(proc.purchase(po,admin).data(),"items").get(0);
+                    assertEquals(new BigDecimal("4.8000"),savedLine.get("totalAmount"));
+                    assertEquals(new BigDecimal("1.7500"),((Map<?,?>)savedLine.get("source")).get("quote"));
+                    var invalid=new HashMap<String,Object>(line);
+                    invalid.put("sourceId",id);
+                    assertThrows(IllegalArgumentException.class,()->proc.create(Map.of("supplierId",supplier,"warehouseId",1,
+                            "idempotencyKey","bad44","items",List.of(invalid)),admin));
                     assertEquals(0,new BigDecimal("2.25").compareTo(db.queryForObject(
                             "SELECT reference_purchase_price FROM warehouse_goods WHERE id=?",BigDecimal.class,good)));
                 }

@@ -113,7 +113,62 @@ public class GoodsProcurementController {
         Map<String,Object> result=db.queryForMap("SELECT p.id,p.po_no poNo,p.status,p.warehouse_id warehouseId,w.warehouse_name warehouseName,p.tracking_no trackingNo,p.order_no orderNo,p.expected_arrival_date expectedArrivalDate,p.note,p.created_at createdAt,s.supplier_name supplierName FROM purchase_orders p JOIN suppliers s ON s.id=p.supplier_id LEFT JOIN warehouses w ON w.id=p.warehouse_id WHERE p.id=?",id);
         List<Map<String,Object>> lines=db.queryForList("SELECT i.id,i.warehouse_goods_id goodsId,g.goods_code goodsCode,COALESCE((SELECT display_code FROM goods_code_issues WHERE goods_id=g.id),g.goods_code) receiptCode,g.goods_name goodsName,g.specification,g.unit,i.ordered_qty orderedQty,i.confirmed_qty confirmedQty,i.received_qty receivedQty,i.unit_price suggestedPrice,i.total_amount totalAmount FROM purchase_order_items i JOIN warehouse_goods g ON g.id=i.warehouse_goods_id WHERE i.purchase_order_id=? ORDER BY i.id",id);
         if(lines.isEmpty())throw new IllegalArgumentException("不是仓库货品采购单");
+        if(auth.hasPermission(user.id(),"selection.view")&&auth.hasPermission(user.id(),"warehouse.goods.purchase")){
+            var snapshots=new HashMap<Long,Map<String,Object>>();
+            for(var entry:db.queryForList("""
+                SELECT x.item_id itemId,x.candidate_id sourceId,x.source_url url,x.specification,x.quoted_price quote,
+                       x.purchase_unit unit,x.pieces,x.piece_unit pieceUnit
+                FROM purchase_item_sources x JOIN purchase_order_items i ON i.id=x.item_id WHERE i.purchase_order_id=?
+                """,id))snapshots.put(id(entry,"itemId"),entry);
+            for(var line:lines)line.put("source",snapshots.get(id(line,"id")));
+        }
         result.put("items",lines);return ApiResponse.ok(result);
+    }
+
+    private static final String SOURCES="""
+        SELECT c.id,c.source_url url,c.title,c.specification,c.purchase_price quote,g.unit,
+               CAST(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.pieces')),'null') AS UNSIGNED) pieces,
+               JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.pieceUnit')) pieceUnit,
+               NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.unit')),'') recordedUnit
+        FROM selection_candidates c JOIN warehouse_goods g ON g.id=c.goods_id
+        WHERE c.goods_id=? AND c.status='APPROVED' AND g.status='ACTIVE' AND g.is_deleted=FALSE
+          AND c.purchase_price>0 AND NOT EXISTS(SELECT 1 FROM goods_retirements r WHERE r.live_goods=g.id)
+          AND COALESCE(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(c.packing,'$.unit')),''),g.unit)=g.unit
+        """;
+
+    @GetMapping("/goods/{goods}/sources")
+    public ApiResponse<Map<String,Object>> sources(@PathVariable long goods,@AuthenticationPrincipal AuthUser user){
+        require(user,"warehouse.goods.purchase");
+        require(user,"selection.view");
+        var sources=db.queryForList(SOURCES+" ORDER BY c.updated_at DESC,c.id DESC",goods);
+        for(var source:sources){
+            if(source.get("pieces")!=null&&dec(source.get("pieces")).signum()>0)
+                source.put("perHundred",dec(source.get("quote")).movePointRight(2)
+                        .divide(dec(source.get("pieces")),6,RoundingMode.HALF_UP));
+        }
+        var history=db.queryForList("""
+            SELECT r.received_at receivedAt,p.po_no poNo,s.supplier_name supplierName,
+                   r.received_qty quantity,r.actual_unit_price price,x.candidate_id sourceId,x.purchase_unit unit
+            FROM purchase_receipts r JOIN purchase_orders p ON p.id=r.purchase_order_id
+            JOIN suppliers s ON s.id=p.supplier_id LEFT JOIN purchase_item_sources x ON x.item_id=r.purchase_order_item_id
+            WHERE r.warehouse_goods_id=? AND r.received_qty>0 AND r.actual_unit_price IS NOT NULL
+            ORDER BY r.received_at DESC,r.id DESC LIMIT 10
+            """,goods);
+        return ApiResponse.ok(Map.of("sources",sources,"history",history));
+    }
+
+    private void saveSource(long item,long goods,Map<String,Object> line,AuthUser user){
+        if(line.get("sourceId")==null)return;
+        require(user,"selection.view");
+        var rows=db.queryForList(SOURCES+" AND c.id=? FOR UPDATE",goods,id(line,"sourceId"));
+        if(rows.size()!=1)throw new IllegalArgumentException("来源与货品或采购单位不符，请重新选择");
+        var src=rows.get(0);
+        if(qty(line,"sourceQuote",true).compareTo(dec(src.get("quote")))!=0||!Objects.equals(line.get("sourceUnit"),src.get("unit")))
+            throw new IllegalArgumentException("来源报价或单位已变化，请重新选择");
+        db.update("""
+            INSERT INTO purchase_item_sources(item_id,candidate_id,source_url,specification,quoted_price,purchase_unit,pieces,piece_unit)
+            VALUES (?,?,?,?,?,?,?,?)
+            """,item,src.get("id"),src.get("url"),src.get("specification"),src.get("quote"),src.get("unit"),src.get("pieces"),src.get("pieceUnit"));
     }
 
     @PostMapping("/purchases") @Transactional
@@ -125,7 +180,9 @@ public class GoodsProcurementController {
         String no=nextCode("PURCHASE_ORDER","PO");
         db.update("INSERT INTO purchase_orders(po_no,supplier_id,warehouse_id,tracking_no,order_no,expected_arrival_date,note,created_by) VALUES (?,?,?,?,?,?,?,?)",no,supplier,warehouse,body.get("trackingNo"),body.get("orderNo"),blank(body.get("expectedArrivalDate"))?null:body.get("expectedArrivalDate"),body.get("note"),user.id());
         long purchaseId=lastId();Set<Long> seen=new HashSet<>();
-        for(Map<String,Object> line:lines){long goods=id(line,"goodsId");ExceptionController.requireTrading(db,goods);if(!seen.add(goods))throw new IllegalArgumentException("同一货品请合并为一行");exists("SELECT COUNT(*) FROM warehouse_goods WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE",goods,"货品不存在或已停用");BigDecimal qty=qty(line,"quantity",true),price=qty(line,"suggestedPrice",false);db.update("INSERT INTO purchase_order_items(purchase_order_id,warehouse_goods_id,ordered_qty,unit_price,total_amount,note) VALUES (?,?,?,?,?,?)",purchaseId,goods,qty,price,qty.multiply(price).setScale(4,RoundingMode.HALF_UP),line.get("note"));}
+        for(Map<String,Object> line:lines){long goods=id(line,"goodsId");ExceptionController.requireTrading(db,goods);if(!seen.add(goods))throw new IllegalArgumentException("同一货品请合并为一行");exists("SELECT COUNT(*) FROM warehouse_goods WHERE id=? AND status='ACTIVE' AND is_deleted=FALSE",goods,"货品不存在或已停用");BigDecimal qty=qty(line,"quantity",true),price=qty(line,"suggestedPrice",false);db.update("INSERT INTO purchase_order_items(purchase_order_id,warehouse_goods_id,ordered_qty,unit_price,total_amount,note) VALUES (?,?,?,?,?,?)",purchaseId,goods,qty,price,qty.multiply(price).setScale(4,RoundingMode.HALF_UP),line.get("note"));
+            saveSource(lastId(),goods,line,user);
+        }
         Map<String,Object> result=Map.of("id",purchaseId,"poNo",no);finish("CREATE",body,purchaseId,result);return ApiResponse.ok(result);
     }
 
